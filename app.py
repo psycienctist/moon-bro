@@ -2735,6 +2735,8 @@ if profile_drawer is not None:
     except Exception:
         st.session_state["profile_drawer_open"] = False
 render_page_help(current_page)
+# The options menu sits in the top right corner of every page, not only Tarot.
+tarot_reading.render_options_menu()
 
 NAV_ITEMS = [
     ("Calendar", "📅", "Inspect"),
