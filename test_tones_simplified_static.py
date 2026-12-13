@@ -19,8 +19,13 @@ assert "Standard" not in tones_source
 assert 'id="beat"' in tones_source
 assert 'value="7.83"' in tones_source
 assert 'id="cycle-mode"' in tones_source
+assert '<option value="steady" selected>Single tone</option>' in tones_source
 assert '<option value="random">Random</option>' in tones_source
 assert '<option value="sweep">Chakra Sweep</option>' in tones_source
+
+# Single tone is the default sequence and never starts the auto-shift timer.
+assert 'if (cycleModeSelect.value === "steady") return;' in tones_source
+assert "startSequenceTimer();" in tones_source
 
 # Playback always uses the same sine waveform and an 11-second cadence, while
 # the user can choose the binaural beat difference and sequence behavior.
