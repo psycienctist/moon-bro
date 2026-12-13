@@ -5,6 +5,7 @@ Special:FilePath endpoint; internet access is needed to display the card images.
 """
 from __future__ import annotations
 
+import json
 import random
 import re
 from datetime import datetime, timezone
@@ -508,6 +509,614 @@ def failure_message(failures: list[str]) -> str:
     return "Didn't answer: " + "; ".join(failures) + "."
 
 
+# ---------------------------------------------------------------------------
+# Slot machine, re-rolls, votes, export and import
+# ---------------------------------------------------------------------------
+SLOT_LABELS = POSITIONS["Three-card reflection"]
+MAX_REROLLS = 3  # "New synthesis" taps allowed per reading
+REVERSED_CHANCE = 0.28  # same chance as _draw_cards
+# Every synthesis model, in SYNTHESIS_CHAIN order. A re-roll starts at the model after the last writer.
+SYNTHESIS_MODELS = tuple(
+    (provider, model)
+    for provider in SYNTHESIS_CHAIN
+    for model in (
+        OPENROUTER_FREE_MODELS if provider == "openrouter"
+        else (GROQ_MODEL,) if provider == "groq"
+        else (CLOUDFLARE_MODEL,) if provider == "cloudflare"
+        else ()
+    )
+)
+EXPORT_FORMAT = "lunatick-tarot-reading"
+EXPORT_VERSION = 1
+MAX_IMPORT_BYTES = 200_000
+_CARD_LOOKUP = {card["name"]: card for card in DECK}
+
+_READING_STATE_KEYS = (
+    "tarot_slots",
+    "tarot_selected_slot",
+    "tarot_selected_reading",
+    "tarot_card_meanings",
+    "tarot_card_details",
+    "tarot_cards_pending",
+    "tarot_synthesis_versions",
+    "tarot_synthesis_view",
+    "tarot_reroll_count",
+    "tarot_desc_mode",
+    "tarot_votes",
+    "tarot_synthesis_error",
+    "tarot_failed_attempts",
+)
+
+
+def _pull_card(taken) -> tuple[dict, bool]:
+    """One random card that is not already in the reading, reversed 28% of the time."""
+    taken = set(taken)
+    pool = [card for card in DECK if card["name"] not in taken]
+    return random.choice(pool), random.random() < REVERSED_CHANCE
+
+
+def pull_into_slots(slots: list) -> list:
+    """Fill the next empty slot, left to right. Returns the new slot list (at most 3)."""
+    slots = list(slots)
+    if len(slots) >= 3:
+        return slots
+    card, reversed_card = _pull_card(name for name, _ in slots)
+    slots.append((card["name"], reversed_card))
+    return slots
+
+
+def _model_label(provider: str, model: str) -> str:
+    return f"{PROVIDER_NAMES.get(provider, provider)} ({model})"
+
+
+def synthesis_model_index(result: dict | None) -> int | None:
+    """Where the model that wrote this reading sits in SYNTHESIS_MODELS."""
+    label = (result or {}).get("label")
+    for index, (provider, model) in enumerate(SYNTHESIS_MODELS):
+        if _model_label(provider, model) == label:
+            return index
+    return None
+
+
+def reroll_order(previous_index: int | None) -> tuple[tuple[str, str], ...]:
+    """Models for a re-roll: the one after the last writer first, wrapping round, never the last writer."""
+    count = len(SYNTHESIS_MODELS)
+    if previous_index is None:
+        return SYNTHESIS_MODELS
+    return tuple(SYNTHESIS_MODELS[(previous_index + step) % count] for step in range(1, count))
+
+
+def _run_model(provider: str, model: str, prompt: str) -> tuple[str | None, str | None, list[str]]:
+    """One model's turn. OpenRouter calls only the named model; Groq and Cloudflare have one model each."""
+    if provider == "openrouter":
+        key = _get_key("openrouter")
+        if not key:
+            return None, None, []
+        label = _model_label(provider, model)
+        text, error = _call_openrouter(prompt, key, model)
+        if text:
+            return text, label, []
+        return None, None, [f"{label}: {error}"]
+    return _run_provider(provider, prompt)
+
+
+def reroll_reading(previous: dict | None, drawn, labels, meanings, intention: str, sky: dict | None = None) -> dict:
+    """A new synthesis with the same prompt, starting at the model after the one that wrote `previous`."""
+    prompt = _synthesis_prompt(drawn, labels, meanings, intention, sky)
+    failures: list[str] = []
+    for provider, model in reroll_order(synthesis_model_index(previous)):
+        text, label, model_failures = _run_model(provider, model, prompt)
+        failures.extend(model_failures)
+        if text:
+            body, tag = parse_tag(text)
+            return {"provider": provider, "label": label, "text": body, "tag": tag, "failures": failures}
+    return {"provider": None, "label": None, "text": None, "tag": None, "failures": failures}
+
+
+def can_reroll(state) -> bool:
+    return bool(state.get("tarot_synthesis_versions")) and int(state.get("tarot_reroll_count", 0)) < MAX_REROLLS
+
+
+def _secrets_have_keys() -> bool:
+    """True when Streamlit secrets hold a key for at least one provider. The keys box is then hidden."""
+    try:
+        server_keys = st.secrets.get("tarot", {}) or {}
+        has = lambda name: bool(str(server_keys.get(name, "") or "").strip())  # noqa: E731
+        return has("openrouter") or has("groq") or (has("cloudflare_account_id") and has("cloudflare_api_token"))
+    except Exception:
+        return False
+
+
+def reading_drawn(reading: dict) -> list[tuple[dict, bool]]:
+    return [(_CARD_LOOKUP[name], bool(reversed_card)) for name, reversed_card in reading["cards"]]
+
+
+def _vote_mark(vote: str | None) -> str:
+    return {"up": "👍", "down": "👎"}.get(vote or "", "")
+
+
+def export_markdown(state) -> str:
+    """The .md file: the existing _build_reading_markdown (unchanged), fed with every synthesis
+    version and each vote, so that function itself did not need to change."""
+    reading = state["tarot_selected_reading"]
+    drawn = reading_drawn(reading)
+    votes = state.get("tarot_votes") or {}
+    meanings = []
+    for index, meaning in enumerate(state.get("tarot_card_meanings") or []):
+        mark = _vote_mark(votes.get(f"card-{index}"))
+        meanings.append(meaning + (f"\n\n_Your vote: {mark}_" if mark else ""))
+    versions = state.get("tarot_synthesis_versions") or []
+    blocks = []
+    for index, version in enumerate(versions):
+        text = synthesis_markdown(version.get("first"), version.get("second"))
+        if not text:
+            continue
+        if len(versions) > 1:
+            text = f"**Version {index + 1}**\n\n" + text
+        marks = [
+            f"{name}: {_vote_mark(votes.get(f'{prefix}-{index}'))}"
+            for prefix, name in (("syn", "first reading"), ("rev", "second opinion"))
+            if votes.get(f"{prefix}-{index}")
+        ]
+        if marks:
+            text += "\n\n_Your votes: " + ", ".join(marks) + "_"
+        blocks.append(text)
+    return _build_reading_markdown(drawn, SLOT_LABELS, reading.get("intention", ""), meanings,
+                                   "\n\n".join(blocks) or None)
+
+
+def _clean_result(result: dict | None) -> dict | None:
+    if not result or not result.get("text"):
+        return None
+    return {
+        "provider": result.get("provider"),
+        "label": result.get("label"),
+        "text": str(result.get("text")),
+        "tag": result.get("tag"),
+        "failures": [str(line) for line in (result.get("failures") or [])],
+    }
+
+
+def export_json(state) -> str:
+    """The .json file: everything needed to open the reading again with Import."""
+    reading = state["tarot_selected_reading"]
+    payload = {
+        "format": EXPORT_FORMAT,
+        "version": EXPORT_VERSION,
+        "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "reading": {
+            "cards": [[name, bool(reversed_card)] for name, reversed_card in reading["cards"]],
+            "intention": reading.get("intention", ""),
+        },
+        "meanings": list(state.get("tarot_card_meanings") or []),
+        "card_details": list(state.get("tarot_card_details") or []),
+        "synthesis_versions": [
+            {
+                "first": _clean_result(version.get("first")),
+                "second": _clean_result(version.get("second")),
+                "second_failures": version.get("second_failures"),
+            }
+            for version in (state.get("tarot_synthesis_versions") or [])
+        ],
+        "votes": dict(state.get("tarot_votes") or {}),
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def parse_reading_file(raw: bytes) -> dict:
+    """Check an exported .json file and return the reading in it. Raises ValueError with a plain message."""
+    not_a_reading = "That file isn't a LunaTicK reading. Import the .json file from Export."
+    if len(raw) > MAX_IMPORT_BYTES:
+        raise ValueError(not_a_reading)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise ValueError(not_a_reading) from None
+    if not isinstance(data, dict) or data.get("format") != EXPORT_FORMAT:
+        raise ValueError(not_a_reading)
+    damaged = "That reading file is damaged, so it couldn't be opened."
+    reading = data.get("reading") if isinstance(data.get("reading"), dict) else {}
+    cards = reading.get("cards")
+    if not isinstance(cards, list) or len(cards) != 3:
+        raise ValueError(damaged)
+    parsed_cards = []
+    for item in cards:
+        if not isinstance(item, list) or len(item) != 2 or item[0] not in _CARD_LOOKUP:
+            raise ValueError(damaged)
+        parsed_cards.append((item[0], bool(item[1])))
+    if len({name for name, _ in parsed_cards}) != 3:
+        raise ValueError(damaged)
+    meanings = data.get("meanings")
+    if not (isinstance(meanings, list) and len(meanings) == 3 and all(isinstance(m, str) for m in meanings)):
+        meanings = [_fallback_meaning(_CARD_LOOKUP[name], rev) for name, rev in parsed_cards]
+    details = data.get("card_details")
+    if not (isinstance(details, list) and all(isinstance(d, dict) for d in details)):
+        details = []
+    versions = []
+    for version in data.get("synthesis_versions") or []:
+        if not isinstance(version, dict):
+            continue
+        first = _clean_result(version.get("first") if isinstance(version.get("first"), dict) else None)
+        if not first:
+            continue
+        second = _clean_result(version.get("second") if isinstance(version.get("second"), dict) else None)
+        second_failures = version.get("second_failures")
+        if not isinstance(second_failures, list):
+            second_failures = None
+        versions.append({"first": first, "second": second, "second_failures": second_failures})
+    votes = data.get("votes") if isinstance(data.get("votes"), dict) else {}
+    votes = {str(k): v for k, v in votes.items() if v in ("up", "down")}
+    return {
+        "cards": parsed_cards,
+        "intention": str(reading.get("intention") or "")[:240],
+        "meanings": meanings,
+        "card_details": [
+            {"label": d.get("label"), "failures": [str(x) for x in (d.get("failures") or [])]} for d in details
+        ],
+        "versions": versions[: MAX_REROLLS + 1],
+        "votes": votes,
+    }
+
+
+def reset_reading(state) -> None:
+    for state_key in _READING_STATE_KEYS + _SYNTHESIS_STATE_KEYS:
+        state.pop(state_key, None)
+    state["tarot_reading_id"] = int(state.get("tarot_reading_id", 0)) + 1
+
+
+def apply_imported_reading(state, parsed: dict) -> None:
+    """Open an imported reading in the slots and the description box."""
+    reset_reading(state)
+    state["tarot_slots"] = list(parsed["cards"])
+    state["tarot_selected_reading"] = {"cards": list(parsed["cards"]), "intention": parsed["intention"]}
+    state["tarot_card_meanings"] = list(parsed["meanings"])
+    state["tarot_card_details"] = list(parsed["card_details"])
+    state["tarot_synthesis_versions"] = list(parsed["versions"])
+    state["tarot_synthesis_view"] = max(len(parsed["versions"]) - 1, 0)
+    state["tarot_reroll_count"] = max(len(parsed["versions"]) - 1, 0)
+    state["tarot_votes"] = dict(parsed["votes"])
+    state["tarot_desc_mode"] = "synthesis" if parsed["versions"] else "card"
+    state["tarot_selected_slot"] = 0
+
+
+def record_pull(state, intention: str) -> None:
+    """Lever pull: fill the next slot, select it, and on the third pull set up the finished reading
+    with the written meanings and mark the AI card readings as due."""
+    slots = pull_into_slots(state.get("tarot_slots") or [])
+    state["tarot_slots"] = slots
+    state["tarot_selected_slot"] = len(slots) - 1
+    state["tarot_desc_mode"] = "card"
+    if len(slots) == 3:
+        state["tarot_selected_reading"] = {"cards": list(slots), "intention": (intention or "").strip()}
+        state["tarot_card_meanings"] = [_fallback_meaning(_CARD_LOOKUP[n], r) for n, r in slots]
+        state["tarot_card_details"] = []
+        state["tarot_cards_pending"] = True
+        for state_key in _SYNTHESIS_STATE_KEYS:
+            state.pop(state_key, None)
+
+
+def run_card_readings(state) -> None:
+    """The one read_cards call after the third pull. AI readings replace the written meanings."""
+    if not state.get("tarot_cards_pending"):
+        return
+    reading = state["tarot_selected_reading"]
+    drawn = reading_drawn(reading)
+    start = int(state.get("tarot_card_start", 0)) % len(CARD_ROTATION)
+    prompts = [
+        _card_prompt(card, reversed_card, position, reading.get("intention", ""))
+        for (card, reversed_card), position in zip(drawn, SLOT_LABELS)
+    ]
+    results = read_cards(prompts, start)
+    state["tarot_card_start"] = next_card_start(start)
+    state["tarot_card_meanings"] = [
+        result["text"] if result["text"] else _fallback_meaning(card, reversed_card)
+        for result, (card, reversed_card) in zip(results, drawn)
+    ]
+    state["tarot_card_details"] = [{"label": r["label"], "failures": list(r["failures"])} for r in results]
+    state["tarot_cards_pending"] = False
+
+
+def _synthesis_inputs(state):
+    reading = state["tarot_selected_reading"]
+    return (reading_drawn(reading), SLOT_LABELS, list(state["tarot_card_meanings"]),
+            reading.get("intention", ""), state.get("tarot_sky"))
+
+
+def _new_version(state, result: dict, drawn, labels, meanings, intention, sky) -> dict:
+    """Wrap a synthesis; after NONE a second opinion from a different provider runs on its own."""
+    version = {"first": result, "second": None, "second_failures": None}
+    if needs_auto_second_opinion(result):
+        review = second_opinion(result, drawn, labels, meanings, intention, sky)
+        if review["text"]:
+            version["second"] = review
+        else:
+            version["second_failures"] = review["failures"]
+    return version
+
+
+def run_synthesis(state) -> bool:
+    """The first synthesis (existing first_reading). Returns True when a reading came back."""
+    run_card_readings(state)
+    if not any(_provider_ready(provider) for provider in SYNTHESIS_CHAIN):
+        state["tarot_synthesis_error"] = "Add an API key to synthesize your reading."
+        return False
+    drawn, labels, meanings, intention, sky = _synthesis_inputs(state)
+    result = first_reading(drawn, labels, meanings, intention, sky)
+    if not result["text"]:
+        state.setdefault("tarot_failed_attempts", []).append({"what": "Synthesis", "failures": result["failures"]})
+        state["tarot_synthesis_error"] = (
+            "Synthesis is unavailable right now. Your three cards still stand. Try again in a moment."
+        )
+        return False
+    state["tarot_synthesis_versions"] = [_new_version(state, result, drawn, labels, meanings, intention, sky)]
+    state["tarot_synthesis_view"] = 0
+    state["tarot_reroll_count"] = 0
+    state["tarot_desc_mode"] = "synthesis"
+    state.pop("tarot_synthesis_error", None)
+    return True
+
+
+def run_reroll(state) -> bool:
+    """"New synthesis": the next model after the latest version's writer. Only a reading that comes
+    back counts toward the limit of MAX_REROLLS."""
+    if not can_reroll(state):
+        return False
+    versions = state["tarot_synthesis_versions"]
+    drawn, labels, meanings, intention, sky = _synthesis_inputs(state)
+    result = reroll_reading(versions[-1]["first"], drawn, labels, meanings, intention, sky)
+    if not result["text"]:
+        state.setdefault("tarot_failed_attempts", []).append({"what": "New synthesis", "failures": result["failures"]})
+        state["tarot_synthesis_error"] = "A new synthesis isn't available right now. Try again in a moment."
+        return False
+    versions.append(_new_version(state, result, drawn, labels, meanings, intention, sky))
+    state["tarot_synthesis_versions"] = versions
+    state["tarot_synthesis_view"] = len(versions) - 1
+    state["tarot_reroll_count"] = int(state.get("tarot_reroll_count", 0)) + 1
+    state["tarot_desc_mode"] = "synthesis"
+    state.pop("tarot_synthesis_error", None)
+    return True
+
+
+def run_second_opinion(state, index: int) -> None:
+    """The "Get a second opinion" button for one synthesis version (existing second_opinion)."""
+    version = state["tarot_synthesis_versions"][index]
+    drawn, labels, meanings, intention, sky = _synthesis_inputs(state)
+    review = second_opinion(version["first"], drawn, labels, meanings, intention, sky)
+    if review["text"]:
+        version["second"] = review
+        version["second_failures"] = None
+    else:
+        version["second_failures"] = review["failures"]
+
+
+def details_lines(state) -> tuple[list[str], list[str]]:
+    """For the hidden Details menu: (which model wrote what, which providers failed and why).
+    Failure lines carry only a provider, a model and a short reason such as HTTP 429, never a key."""
+    wrote, failed = [], []
+    for index, detail in enumerate(state.get("tarot_card_details") or []):
+        position = SLOT_LABELS[index] if index < len(SLOT_LABELS) else f"Card {index + 1}"
+        wrote.append(f"Card {index + 1} ({position}): " + (detail.get("label") or "written meaning, no AI reading"))
+        failed += [f"Card {index + 1}: {line}" for line in detail.get("failures") or []]
+    versions = state.get("tarot_synthesis_versions") or []
+    for index, version in enumerate(versions):
+        name = "Synthesis" if index == 0 else f"New synthesis {index}"
+        first = version.get("first") or {}
+        wrote.append(f"{name}: {first.get('label') or 'unknown'}")
+        failed += [f"{name}: {line}" for line in first.get("failures") or []]
+        second = version.get("second")
+        if second:
+            wrote.append(f"{name}, second opinion: {second.get('label') or 'unknown'}")
+            failed += [f"{name}, second opinion: {line}" for line in second.get("failures") or []]
+        elif version.get("second_failures") is not None:
+            lines = version["second_failures"] or ["no other provider has a key set"]
+            failed += [f"{name}, second opinion: {line}" for line in lines]
+    for attempt in state.get("tarot_failed_attempts") or []:
+        lines = attempt.get("failures") or ["no provider has a key set"]
+        failed += [f"{attempt.get('what')} (no reading): {line}" for line in lines]
+    return wrote, failed
+
+
+# --- Page ---------------------------------------------------------------------
+
+_SLOT_CSS = (
+    "<style>"
+    ".st-key-tarot_slot_row [data-testid=\"stHorizontalBlock\"]{flex-wrap:nowrap!important;gap:.4rem!important}"
+    ".st-key-tarot_slot_row [data-testid=\"stHorizontalBlock\"]>div[data-testid=\"column\"],"
+    ".st-key-tarot_slot_row [data-testid=\"stHorizontalBlock\"]>div[data-testid=\"stColumn\"]"
+    "{min-width:0!important;flex:1 1 0!important;width:33.333%!important}"
+    ".st-key-tarot_slot_row img{max-width:100%!important;height:auto!important;display:block;margin:0 auto}"
+    ".st-key-tarot_slot_row [data-testid=\"stElementContainer\"]:has(button),"
+    ".st-key-tarot_slot_row [data-testid=\"stButton\"]{width:100%!important}"
+    ".st-key-tarot_slot_row button{min-height:58px!important;width:100%!important;padding:.3rem .25rem!important;"
+    "border:1px solid rgba(188,140,255,.65)!important;border-radius:9px!important}"
+    ".st-key-tarot_slot_row button p{font-size:.78rem!important;line-height:1.15!important;"
+    "white-space:normal!important;overflow-wrap:anywhere!important}"
+    ".st-key-tarot_slot_row [data-testid=\"stCaptionContainer\"]{text-align:center;font-size:.7rem}"
+    "</style>"
+)
+
+
+def _vote_buttons(vote_key: str) -> None:
+    """Anonymous thumbs up / down, kept in this session only and included in Export."""
+    votes = st.session_state.setdefault("tarot_votes", {})
+    current = votes.get(vote_key)
+    reading_id = st.session_state.get("tarot_reading_id", 0)
+    with st.container(horizontal=True, gap="small"):
+        for choice, icon, tip in (("up", "👍", "Helpful"), ("down", "👎", "Not helpful")):
+            if st.button(icon, key=f"tarot_vote_{reading_id}_{vote_key}_{choice}", help=tip,
+                         type="primary" if current == choice else "secondary"):
+                if current == choice:
+                    votes.pop(vote_key, None)  # tap again to take the vote back
+                else:
+                    votes[vote_key] = choice
+                st.rerun()
+
+
+def _render_top_bar() -> None:
+    state = st.session_state
+    with st.container(horizontal=True, gap="small", key="tarot_top_bar"):
+        with st.popover("🃏 Browse all 78"):
+            with st.container(height=360):
+                for card in DECK:
+                    st.markdown(f"**{card['name']}** — {card['upright']}.")
+        with st.popover("⬇ Export"):
+            if state.get("tarot_selected_reading"):
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+                st.download_button("Reading to keep (.md)", data=export_markdown(state),
+                                   file_name=f"lunatick-reading-{stamp}.md", mime="text/markdown",
+                                   key="tarot_export_md", use_container_width=True)
+                st.download_button("File to import later (.json)", data=export_json(state),
+                                   file_name=f"lunatick-reading-{stamp}.json", mime="application/json",
+                                   key="tarot_export_json", use_container_width=True)
+                st.caption("The .md file is easy to read. The .json file opens the reading again with Import.")
+            else:
+                st.caption("Draw three cards to export a reading.")
+        with st.popover("⬆ Import"):
+            uploaded = st.file_uploader("Open a reading you exported (.json)", type=["json"],
+                                        key="tarot_import_file")
+            if uploaded is not None:
+                upload_id = getattr(uploaded, "file_id", None) or f"{uploaded.name}:{uploaded.size}"
+                if state.get("tarot_import_done") != upload_id:
+                    try:
+                        parsed = parse_reading_file(uploaded.getvalue())
+                    except ValueError as exc:
+                        st.warning(str(exc))
+                    else:
+                        apply_imported_reading(state, parsed)
+                        state["tarot_import_done"] = upload_id
+                        st.rerun()
+                else:
+                    st.caption("Reading opened.")
+        with st.popover("ⓘ Details"):
+            wrote, failed = details_lines(state)
+            st.caption("Which AI wrote each part of this reading.")
+            if wrote:
+                st.markdown("\n".join(f"- {line}" for line in wrote))
+            else:
+                st.caption("Nothing yet.")
+            if failed:
+                st.markdown("**Didn't answer**")
+                st.markdown("\n".join(f"- {line}" for line in failed))
+
+
+def _render_slots() -> None:
+    state = st.session_state
+    slots = state.get("tarot_slots") or []
+    selected = state.get("tarot_selected_slot")
+    card_mode = state.get("tarot_desc_mode", "card") == "card"
+    st.markdown(_SLOT_CSS, unsafe_allow_html=True)
+    with st.container(key="tarot_slot_row"):
+        columns = st.columns(3, gap="small")
+        for index, column in enumerate(columns):
+            with column:
+                if index < len(slots):
+                    name, reversed_card = slots[index]
+                    url = _image_url(_CARD_LOOKUP[name])
+                    if url:
+                        st.image(url, width=56)
+                    label = name + (" ↺" if reversed_card else "")
+                    if st.button(label, key=f"tarot_slot_{index}", help=SLOT_LABELS[index], width="stretch",
+                                 type="primary" if (card_mode and index == selected) else "secondary"):
+                        state["tarot_selected_slot"] = index
+                        state["tarot_desc_mode"] = "card"
+                        st.rerun()
+                else:
+                    st.button("✦", key=f"tarot_slot_{index}", disabled=True, help="Empty slot", width="stretch")
+                st.caption(SLOT_LABELS[index])
+
+
+def _render_lever(intention: str) -> None:
+    state = st.session_state
+    slots = state.get("tarot_slots") or []
+    with st.container(horizontal=True, gap="small", vertical_alignment="center", key="tarot_lever_row"):
+        if len(slots) < 3:
+            if st.button(f"🎰 Pull the lever · card {len(slots) + 1} of 3", type="primary",
+                         width="stretch", key="tarot_lever"):
+                record_pull(state, intention)
+                st.rerun()
+        elif not state.get("tarot_synthesis_versions"):
+            if st.button("✨ Synthesize", type="primary", width="stretch", key="tarot_lever_synthesize",
+                         help="Weave the three cards into one closing reflection."):
+                with st.spinner("Bringing your reading together..."):
+                    run_synthesis(state)
+                st.rerun()
+        if slots:
+            if st.button("↻ New", key="tarot_new", help="Clear this reading and start again."):
+                reset_reading(state)
+                st.rerun()
+    if state.get("tarot_synthesis_error"):
+        st.warning(state["tarot_synthesis_error"])
+
+
+def _render_description_box() -> None:
+    state = st.session_state
+    slots = state.get("tarot_slots") or []
+    versions = state.get("tarot_synthesis_versions") or []
+    mode = state.get("tarot_desc_mode", "card")
+    with st.container(height=300, border=True, key="tarot_description_box"):
+        if not slots:
+            st.caption("Pull the lever to draw your first card. Each pull fills the next slot, left to right.")
+        elif mode == "synthesis" and versions:
+            view = min(int(state.get("tarot_synthesis_view", len(versions) - 1)), len(versions) - 1)
+            version = versions[view]
+            st.markdown("#### Bringing the reading together")
+            if len(versions) > 1:
+                st.caption(f"Version {view + 1} of {len(versions)}")
+            st.markdown("**First reading**")
+            st.markdown(version["first"]["text"])
+            _vote_buttons(f"syn-{view}")
+            if version.get("second"):
+                st.markdown("**Second opinion**")
+                st.markdown(version["second"]["text"])
+                _vote_buttons(f"rev-{view}")
+            else:
+                if version.get("second_failures") is not None:
+                    st.caption("A second opinion isn't available right now.")
+                if st.button("Get a second opinion", key=f"tarot_second_opinion_button_{view}",
+                             help="A different AI reviews this reading and says whether it agrees."):
+                    with st.spinner("Getting a second opinion..."):
+                        run_second_opinion(state, view)
+                    st.rerun()
+        else:
+            index = state.get("tarot_selected_slot")
+            index = len(slots) - 1 if index is None or index >= len(slots) else index
+            name, reversed_card = slots[index]
+            card = _CARD_LOOKUP[name]
+            meanings = state.get("tarot_card_meanings") or []
+            meaning = meanings[index] if len(slots) == 3 and index < len(meanings) else _fallback_meaning(card, reversed_card)
+            st.markdown(f"**{SLOT_LABELS[index]}**")
+            st.markdown(f"#### {name}" + (" · Reversed" if reversed_card else ""))
+            st.write(meaning)
+            st.write("**A constructive way forward:** " + card["advice"])
+            st.caption("Keywords: " + card["keywords"])
+            _vote_buttons(f"card-{index}")
+
+
+def _render_synthesis_controls() -> None:
+    state = st.session_state
+    versions = state.get("tarot_synthesis_versions") or []
+    if not versions:
+        return
+    view = int(state.get("tarot_synthesis_view", len(versions) - 1))
+    in_synthesis = state.get("tarot_desc_mode") == "synthesis"
+    with st.container(horizontal=True, gap="small", key="tarot_synthesis_controls"):
+        if len(versions) > 1 or not in_synthesis:
+            for index in range(len(versions)):
+                label = f"✨ {index + 1}" if len(versions) > 1 else "✨ Synthesis"
+                if st.button(label, key=f"tarot_view_version_{index}",
+                             type="primary" if (in_synthesis and index == view) else "secondary",
+                             help=f"Show synthesis version {index + 1}"):
+                    state["tarot_synthesis_view"] = index
+                    state["tarot_desc_mode"] = "synthesis"
+                    st.rerun()
+        left = MAX_REROLLS - int(state.get("tarot_reroll_count", 0))
+        if st.button(f"🔄 New synthesis ({left} left)", key="tarot_reroll", disabled=not can_reroll(state),
+                     help="A different AI model writes a fresh synthesis of the same cards."):
+            with st.spinner("Writing a new synthesis..."):
+                run_reroll(state)
+            st.rerun()
+
+
 def render_tarot() -> None:
     tarot_tab, private_tab = st.tabs(["Tarot", "Community Requests"])
     with private_tab:
@@ -516,258 +1125,45 @@ def render_tarot() -> None:
         st.markdown("## ✦ Tarot")
         st.caption("A reflective reading for perspective—not a fixed prediction or a substitute for your own judgment.")
 
-        # --- Session defaults -------------------------------------------------
-        if "tarot_grid_order" not in st.session_state:
-            st.session_state["tarot_grid_order"] = random.sample(DECK, len(DECK))
-        if "tarot_grid_selected" not in st.session_state:
-            st.session_state["tarot_grid_selected"] = []
-        if "tarot_grid_revealed" not in st.session_state:
-            st.session_state["tarot_grid_revealed"] = False
+        _render_top_bar()
 
-        labels = ["What shaped this", "What is present", "A helpful next step"]
-        selected_indices = st.session_state["tarot_grid_selected"]
-
-        # --- 1. Card picker grid (top of page) --------------------------------
-        st.caption(f"Cards selected: {len(selected_indices)} of 3")
-        st.write("Tap any three face-down cards. Their identities stay hidden until you reveal your draw.")
-
-        with st.container(key="tarot_picker_grid"):
-            for start in range(0, len(DECK), 6):
-                cols = st.columns(6)
-                for offset, col in enumerate(cols):
-                    grid_index = start + offset
-                    if grid_index >= len(DECK):
-                        continue
-                    with col:
-                        is_selected = grid_index in selected_indices
-                        if st.session_state["tarot_grid_revealed"] and is_selected:
-                            card_name = st.session_state["tarot_grid_order"][grid_index]["name"]
-                            button_label = "✓"
-                            help_text = card_name
-                        else:
-                            button_label = "✦" if not is_selected else "✓"
-                            help_text = "Selected card" if is_selected else "Face-down tarot card"
-                        disabled = st.session_state["tarot_grid_revealed"] or (len(selected_indices) >= 3 and not is_selected)
-                        if st.button(button_label, key=f"tarot_grid_card_{grid_index}", help=help_text,
-                                     use_container_width=True, disabled=disabled):
-                            if is_selected:
-                                selected_indices.remove(grid_index)
-                            elif len(selected_indices) < 3:
-                                selected_indices.append(grid_index)
-                            st.session_state["tarot_grid_selected"] = selected_indices
-                            st.rerun()
-
-        selected_animation_css = "".join(
-            f".st-key-tarot_grid_card_{idx} button{{animation:tarotFlip .55s ease-out;}}"
-            for idx in selected_indices
-        )
-        st.markdown(
-            "<style>"
-            "@keyframes tarotFlip{0%{transform:perspective(500px) rotateY(0deg) scale(1);}"
-            "45%{transform:perspective(500px) rotateY(90deg) scale(.94);}"
-            "100%{transform:perspective(500px) rotateY(0deg) scale(1);}}"
-            ".st-key-tarot_picker_grid [data-testid=\"stHorizontalBlock\"]{gap:.4rem!important;}"
-            ".st-key-tarot_picker_grid [data-testid=\"column\"]{min-width:0!important;}"
-            ".st-key-tarot_picker_grid button{min-height:58px!important;font-size:1.25rem!important;"
-            "border:1px solid rgba(188,140,255,.65)!important;border-radius:9px!important;"
-            "background:linear-gradient(145deg,rgba(49,31,84,.95),rgba(9,12,22,.98))!important;"
-            "box-shadow:inset 0 0 0 2px rgba(188,140,255,.08);transition:transform .2s ease,border-color .2s ease;}"
-            ".st-key-tarot_picker_grid button:hover{border-color:#d7b7ff!important;transform:translateY(-2px);}"
-            "@media(max-width:600px){"
-            ".st-key-tarot_picker_grid [data-testid=\"stHorizontalBlock\"]{flex-wrap:wrap!important;}"
-            ".st-key-tarot_picker_grid [data-testid=\"column\"]{flex:1 0 28%!important;width:28%!important;min-width:28%!important;}"
-            "}"
-            "@media(prefers-reduced-motion:reduce){.st-key-tarot_picker_grid button{animation:none!important;transition:none!important;}}"
-            + selected_animation_css +
-            "</style>", unsafe_allow_html=True
-        )
-
-        # --- 2. Intention input -----------------------------------------------
         intention = st.text_input(
             "Optional question or intention", max_chars=240,
             placeholder="What would be useful to reflect on?", key="tarot_intention_picker"
         )
         st.caption("You can leave this blank. Avoid entering private information you would not want saved in the app session.")
 
-        # --- 3. API keys (session only) ---------------------------------------
-        with st.expander("🔑 Connect API keys (optional)"):
-            st.caption(
-                "Keys stay in this browser session only. They are never saved, logged, "
-                "or written to disk, and they disappear when you refresh. "
-                "Without keys, you still get the full reading with the hand-authored card meanings."
-            )
-            st.text_input("Groq API key", type="password", key="tarot_key_groq",
-                          help="Takes turns with Cloudflare on the card readings; second in line for the synthesis.")
-            st.text_input("Cloudflare account ID", type="password", key="tarot_key_cloudflare_account_id",
-                          help="Cloudflare needs both the account ID and an API token with Workers AI permission.")
-            st.text_input("Cloudflare API token", type="password", key="tarot_key_cloudflare_api_token",
-                          help="Takes turns with Groq on the card readings; third in line for the synthesis.")
-            st.text_input("OpenRouter API key", type="password", key="tarot_key_openrouter",
-                          help="Used first for the closing synthesis (free models).")
+        _render_slots()
+        _render_lever(intention)
+        _render_description_box()
+        _render_synthesis_controls()
 
-        # --- 4. Reveal button -------------------------------------------------
-        if len(selected_indices) == 3 and not st.session_state["tarot_grid_revealed"]:
-            if st.button("Reveal my three cards", type="primary", use_container_width=True, key="tarot_reveal_grid"):
-                st.session_state["tarot_grid_revealed"] = True
-                st.session_state["tarot_selected_reading"] = {
-                    "cards": [
-                        (st.session_state["tarot_grid_order"][idx]["name"], random.random() < 0.28)
-                        for idx in selected_indices
-                    ],
-                    "intention": intention.strip(),
-                }
-                st.session_state.pop("tarot_card_meanings", None)
-                _clear_synthesis_state()
-                st.rerun()
+        # The AI card readings run once, after the third pull. The written meanings are already on screen.
+        if st.session_state.get("tarot_cards_pending"):
+            with st.spinner("Reading your cards..."):
+                run_card_readings(st.session_state)
+            st.rerun()
 
-        # --- 5. Revealed reading ---------------------------------------------
-        if st.session_state["tarot_grid_revealed"]:
-            reading = st.session_state.get("tarot_selected_reading")
-            if reading:
-                lookup = {card["name"]: card for card in DECK}
-                drawn = [(lookup[name], reversed_card) for name, reversed_card in reading["cards"]]
-
-                # Compute each card's meaning once per drawing.
-                if "tarot_card_meanings" not in st.session_state:
-                    with st.spinner("Reading your cards..."):
-                        start = int(st.session_state.get("tarot_card_start", 0)) % len(CARD_ROTATION)
-                        prompts = [
-                            _card_prompt(card, reversed_card, position, reading.get("intention", ""))
-                            for (card, reversed_card), position in zip(drawn, labels)
-                        ]
-                        results = read_cards(prompts, start)
-                        st.session_state["tarot_card_start"] = next_card_start(start)
-                        st.session_state["tarot_card_meanings"] = [
-                            result["text"] if result["text"] else _fallback_meaning(card, reversed_card)
-                            for result, (card, reversed_card) in zip(results, drawn)
-                        ]
-                        st.session_state["tarot_card_failures"] = [
-                            line for result in results for line in result["failures"]
-                        ]
-                meanings = st.session_state["tarot_card_meanings"]
-
-                st.markdown("### Your revealed reading")
-                st.markdown(
-                    "<style>.st-key-tarot_reveal_row [data-testid=\"stHorizontalBlock\"]{flex-wrap:nowrap!important;gap:.45rem!important}"
-                    ".st-key-tarot_reveal_row [data-testid=\"stHorizontalBlock\"]>div[data-testid=\"column\"]{min-width:0!important;flex:1 1 0!important;width:33.333%!important}"
-                    ".st-key-tarot_reveal_row img{max-width:100%!important;height:auto!important}"
-                    ".st-key-tarot_reveal_row [data-testid=\"stMarkdownContainer\"]{overflow-wrap:anywhere;font-size:.88rem}"
-                    "@media(max-width:600px){.st-key-tarot_reveal_row [data-testid=\"stHorizontalBlock\"]{flex-wrap:wrap!important}"
-                    ".st-key-tarot_reveal_row [data-testid=\"stHorizontalBlock\"]>div[data-testid=\"column\"]{flex:1 1 100%!important;width:100%!important;min-width:100%!important}}"
-                    "@media(prefers-reduced-motion:reduce){.st-key-tarot_reveal_row *{scroll-behavior:auto!important;}}"
-                    "</style>", unsafe_allow_html=True
+        # API keys (session only). Hidden when Streamlit secrets already hold keys.
+        if not _secrets_have_keys():
+            with st.expander("🔑 Connect API keys (optional)"):
+                st.caption(
+                    "Keys stay in this browser session only. They are never saved, logged, "
+                    "or written to disk, and they disappear when you refresh. "
+                    "Without keys, you still get the full reading with the hand-authored card meanings."
                 )
-                with st.container(key="tarot_reveal_row"):
-                    reveal_cols = st.columns(3, gap="small")
-                    for col, ((card, reversed_card), position, meaning) in zip(
-                        reveal_cols, zip(drawn, labels, meanings)
-                    ):
-                        with col:
-                            _display_card(card, reversed_card, position, meaning_override=meaning)
-                card_failures = st.session_state.get("tarot_card_failures") or []
-                if card_failures:
-                    st.caption("Card readings: " + failure_message(card_failures)
-                               + " A card with no AI reading shows its written meaning.")
+                st.text_input("Groq API key", type="password", key="tarot_key_groq",
+                              help="Takes turns with Cloudflare on the card readings; second in line for the synthesis.")
+                st.text_input("Cloudflare account ID", type="password", key="tarot_key_cloudflare_account_id",
+                              help="Cloudflare needs both the account ID and an API token with Workers AI permission.")
+                st.text_input("Cloudflare API token", type="password", key="tarot_key_cloudflare_api_token",
+                              help="Takes turns with Groq on the card readings; third in line for the synthesis.")
+                st.text_input("OpenRouter API key", type="password", key="tarot_key_openrouter",
+                              help="Used first for the closing synthesis (free models).")
 
-                # --- Synthesis --------------------------------------------------
-                intention_text = reading.get("intention", "")
-                sky = st.session_state.get("tarot_sky")
-                first = st.session_state.get("tarot_first_reading")
-                second = st.session_state.get("tarot_second_opinion")
-                if first:
-                    st.markdown("### Bringing the reading together")
-                    st.markdown(f"**First reading** · {first['label']}")
-                    st.markdown(first["text"])
-                    if first.get("failures"):
-                        st.caption(failure_message(first["failures"]))
-                    if second:
-                        st.markdown(f"**Second opinion** · {second['label']}")
-                        st.markdown(second["text"])
-                        if second.get("failures"):
-                            st.caption(failure_message(second["failures"]))
-                    else:
-                        second_failures = st.session_state.get("tarot_second_failures")
-                        if second_failures is not None:
-                            st.warning(
-                                "A second opinion isn't available right now. "
-                                + (failure_message(second_failures) if second_failures
-                                   else "No other provider has a key set.")
-                            )
-                        if st.button(
-                            "Get a second opinion",
-                            use_container_width=True,
-                            key="tarot_second_opinion_button",
-                            help="A different AI reviews this reading and says whether it agrees.",
-                        ):
-                            with st.spinner("Getting a second opinion..."):
-                                result = second_opinion(first, drawn, labels, meanings, intention_text, sky)
-                            if result["text"]:
-                                st.session_state["tarot_second_opinion"] = result
-                                st.session_state.pop("tarot_second_failures", None)
-                            else:
-                                st.session_state["tarot_second_failures"] = result["failures"]
-                            st.rerun()
-                else:
-                    if st.button(
-                        "✨ Synthesize my reading",
-                        type="primary",
-                        use_container_width=True,
-                        key="tarot_synthesis_button",
-                        help="Weave the three cards into one closing reflection.",
-                    ):
-                        if not any(_provider_ready(provider) for provider in SYNTHESIS_CHAIN):
-                            st.warning("Add an API key above to synthesize your reading.")
-                        else:
-                            with st.spinner("Bringing your reading together..."):
-                                result = first_reading(drawn, labels, meanings, intention_text, sky)
-                            if result["text"]:
-                                st.session_state["tarot_first_reading"] = result
-                                if needs_auto_second_opinion(result):
-                                    with st.spinner("Getting a second opinion..."):
-                                        review = second_opinion(result, drawn, labels, meanings, intention_text, sky)
-                                    if review["text"]:
-                                        st.session_state["tarot_second_opinion"] = review
-                                    else:
-                                        st.session_state["tarot_second_failures"] = review["failures"]
-                                st.rerun()
-                            else:
-                                st.warning(
-                                    "Synthesis is unavailable right now. Your three cards above still stand — "
-                                    "try the button again in a moment. "
-                                    + (failure_message(result["failures"]) if result["failures"] else "")
-                                )
+        st.info(
+            "Reflection, not fate: a difficult theme is not a sentence or a guarantee. "
+            "Use it as a prompt to prepare, seek support, set a boundary, or choose a different approach."
+        )
 
-                st.info(
-                    "Reflection, not fate: a difficult theme is not a sentence or a guarantee. "
-                    "Use it as a prompt to prepare, seek support, set a boundary, or choose a different approach."
-                )
 
-                # --- Save reading -----------------------------------------------
-                md = _build_reading_markdown(
-                    drawn, labels, reading.get("intention", ""), meanings,
-                    synthesis_markdown(
-                        st.session_state.get("tarot_first_reading"),
-                        st.session_state.get("tarot_second_opinion"),
-                    ),
-                )
-                st.download_button(
-                    "📥 Save this reading (.md)",
-                    data=md,
-                    file_name=f"lunatick-reading-{datetime.now(timezone.utc).strftime('%Y%m%d')}.md",
-                    mime="text/markdown",
-                    use_container_width=True,
-                    key="tarot_save_reading",
-                )
-
-            if st.button("Shuffle and draw again", use_container_width=True, key="tarot_grid_shuffle_again"):
-                st.session_state["tarot_grid_order"] = random.sample(DECK, len(DECK))
-                st.session_state["tarot_grid_selected"] = []
-                st.session_state["tarot_grid_revealed"] = False
-                st.session_state.pop("tarot_selected_reading", None)
-                st.session_state.pop("tarot_card_meanings", None)
-                _clear_synthesis_state()
-                st.rerun()
-
-        with st.expander("Browse all 78 cards and their meanings"):
-            for card in DECK:
-                st.markdown(f"**{card['name']}** — {card['upright']}.")
