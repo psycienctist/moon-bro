@@ -6,6 +6,7 @@ Special:FilePath endpoint; internet access is needed to display the card images.
 from __future__ import annotations
 
 import random
+import re
 from datetime import datetime, timezone
 from urllib.parse import quote
 import requests
@@ -13,6 +14,22 @@ import streamlit as st
 import reading_requests
 
 TAROT_MODULE_VERSION = "lunatick_tarot_v2"
+
+# ---------------------------------------------------------------------------
+# SETTINGS: models and provider orders. Swap a model or an order on one line.
+# Keys go in Streamlit secrets under [tarot]: openrouter, groq,
+# cloudflare_account_id, cloudflare_api_token (see .streamlit/secrets.toml.example).
+# ---------------------------------------------------------------------------
+GROQ_MODEL = "openai/gpt-oss-20b"
+GROQ_REASONING_EFFORT = "low"  # keeps gpt-oss's thinking short so the reply fits in 320 tokens
+CLOUDFLARE_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+OPENROUTER_FREE_MODELS = (  # tried in this order, one call each, until one answers
+    "google/gemma-4-31b-it:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "google/gemma-4-26b-a4b-it:free",
+)
+CARD_ROTATION = ("groq", "cloudflare")                # cards take turns: Groq, Cloudflare, Groq...
+SYNTHESIS_CHAIN = ("openrouter", "groq", "cloudflare")  # first reading; second opinion uses a different one
 
 MAJORS = [
 ("The Fool","beginnings, openness, a leap of faith","recklessness, hesitation, or a need to check your footing","Approach the next step with curiosity, while giving yourself enough information to feel grounded."),
@@ -93,21 +110,20 @@ POSITIONS = {
 }
 
 # ---------------------------------------------------------------------------
-# LLM provider routing
+# LLM provider routing (models and orders live in SETTINGS at the top)
 # ---------------------------------------------------------------------------
-CARD_CHAIN = ("openrouter", "groq", "gemini")
-SYNTHESIS_CHAIN = ("gemini", "groq", "openrouter")
+PROVIDER_NAMES = {"openrouter": "OpenRouter", "groq": "Groq", "cloudflare": "Cloudflare"}
 
 
-def _get_key(provider: str) -> str | None:
-    """Session-entered key first, then server fallback from secrets.toml."""
-    user_key = str(st.session_state.get(f"tarot_key_{provider}", "") or "").strip()
+def _get_key(name: str) -> str | None:
+    """Session-entered value first, then server fallback from the [tarot] section of secrets.toml."""
+    user_key = str(st.session_state.get(f"tarot_key_{name}", "") or "").strip()
     if user_key:
         return user_key
     try:
         server_keys = st.secrets.get("tarot", {})
         if server_keys:
-            server_key = str(server_keys.get(provider, "") or "").strip()
+            server_key = str(server_keys.get(name, "") or "").strip()
             if server_key:
                 return server_key
     except Exception:
@@ -115,90 +131,276 @@ def _get_key(provider: str) -> str | None:
     return None
 
 
-def _call_openrouter(prompt: str, key: str) -> str | None:
+def _provider_ready(provider: str) -> bool:
+    if provider == "cloudflare":
+        return bool(_get_key("cloudflare_account_id") and _get_key("cloudflare_api_token"))
+    return bool(_get_key(provider))
+
+
+def _error_reason(exc: Exception) -> str:
+    """Short failure reason. Never the exception text, which can contain a URL."""
+    if isinstance(exc, requests.Timeout):
+        return "timed out"
+    if isinstance(exc, requests.RequestException):
+        return "connection error"
+    return "unreadable reply"
+
+
+def _post(url: str, headers: dict, payload: dict) -> tuple[dict | None, str | None]:
+    """POST and return (json, None) or (None, short reason)."""
     try:
-        response = requests.post(
-            "https://openrouter.ai/api/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {key}",
-                "Content-Type": "application/json",
-                "HTTP-Referer": "https://moonbro.streamlit.app/",
-                "X-Title": "LunaTicK",
-            },
-            json={
-                "model": "meta-llama/llama-3.1-8b-instruct:free",
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 320,
-                "temperature": 0.7,
-            },
-            timeout=12,
-        )
-        if response.status_code == 200:
-            return response.json()["choices"][0]["message"]["content"].strip()
-    except Exception:
-        return None
-    return None
-
-
-def _call_groq(prompt: str, key: str) -> str | None:
+        response = requests.post(url, headers=headers, json=payload, timeout=12)
+    except Exception as exc:  # noqa: BLE001
+        return None, _error_reason(exc)
+    if response.status_code != 200:
+        return None, f"HTTP {response.status_code}"
     try:
-        response = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={
-                "model": "llama-3.1-8b-instant",
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 320,
-                "temperature": 0.7,
-            },
-            timeout=12,
-        )
-        if response.status_code == 200:
-            return response.json()["choices"][0]["message"]["content"].strip()
+        return response.json(), None
     except Exception:
-        return None
-    return None
+        return None, "unreadable reply"
 
 
-def _call_gemini(prompt: str, key: str) -> str | None:
+def _chat_text(data: dict) -> tuple[str | None, str | None]:
     try:
-        response = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={key}",
-            headers={"Content-Type": "application/json"},
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"maxOutputTokens": 320, "temperature": 0.7},
-            },
-            timeout=12,
-        )
-        if response.status_code == 200:
-            data = response.json()
-            return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        text = (data["choices"][0]["message"]["content"] or "").strip()
     except Exception:
-        return None
-    return None
+        return None, "unreadable reply"
+    return (text, None) if text else (None, "empty reply")
 
 
-def _try_provider(provider: str, prompt: str) -> str | None:
-    key = _get_key(provider)
-    if not key:
-        return None
+def _call_openrouter(prompt: str, key: str, model: str) -> tuple[str | None, str | None]:
+    data, error = _post(
+        "https://openrouter.ai/api/v1/chat/completions",
+        {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://moonbro.streamlit.app/",
+            "X-Title": "LunaTicK",
+        },
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 320,
+            "temperature": 0.7,
+        },
+    )
+    return (None, error) if error else _chat_text(data)
+
+
+def _call_groq(prompt: str, key: str) -> tuple[str | None, str | None]:
+    data, error = _post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        {
+            "model": GROQ_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 320,
+            "temperature": 0.7,
+            "reasoning_effort": GROQ_REASONING_EFFORT,
+        },
+    )
+    return (None, error) if error else _chat_text(data)
+
+
+def _call_cloudflare(prompt: str, account_id: str, token: str) -> tuple[str | None, str | None]:
+    data, error = _post(
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{CLOUDFLARE_MODEL}",
+        {"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        {
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 320,
+            "temperature": 0.7,
+        },
+    )
+    if error:
+        return None, error
+    try:
+        text = str(data["result"]["response"] or "").strip()
+    except Exception:
+        return None, "unreadable reply"
+    return (text, None) if text else (None, "empty reply")
+
+
+def _run_provider(provider: str, prompt: str) -> tuple[str | None, str | None, list[str]]:
+    """One provider's turn. Returns (text, label, failures).
+
+    OpenRouter walks OPENROUTER_FREE_MODELS in order and stops at the first usable reply.
+    A provider with no key makes no call and adds no failure line.
+    """
+    failures: list[str] = []
+    name = PROVIDER_NAMES.get(provider, provider)
     if provider == "openrouter":
-        return _call_openrouter(prompt, key)
+        key = _get_key("openrouter")
+        if not key:
+            return None, None, failures
+        for model in OPENROUTER_FREE_MODELS:
+            text, error = _call_openrouter(prompt, key, model)
+            if text:
+                return text, f"{name} ({model})", failures
+            failures.append(f"{name} ({model}): {error}")
+        return None, None, failures
     if provider == "groq":
-        return _call_groq(prompt, key)
-    if provider == "gemini":
-        return _call_gemini(prompt, key)
-    return None
+        key = _get_key("groq")
+        if not key:
+            return None, None, failures
+        text, error = _call_groq(prompt, key)
+        label = f"{name} ({GROQ_MODEL})"
+    elif provider == "cloudflare":
+        account_id, token = _get_key("cloudflare_account_id"), _get_key("cloudflare_api_token")
+        if not (account_id and token):
+            return None, None, failures
+        text, error = _call_cloudflare(prompt, account_id, token)
+        label = f"{name} ({CLOUDFLARE_MODEL})"
+    else:
+        return None, None, failures
+    if text:
+        return text, label, failures
+    failures.append(f"{label}: {error}")
+    return None, None, failures
 
 
-def _chain(prompt: str, chain: tuple[str, ...]) -> str | None:
-    """Try each provider once, in order. No retries within a provider."""
+def _run_chain(prompt: str, chain: tuple[str, ...]) -> dict:
+    """Try each provider in order until one answers.
+
+    Returns {"provider", "label", "text", "failures"}; provider is None when nobody answered.
+    """
+    failures: list[str] = []
     for provider in chain:
-        result = _try_provider(provider, prompt)
-        if result:
-            return result
-    return None
+        text, label, provider_failures = _run_provider(provider, prompt)
+        failures.extend(provider_failures)
+        if text:
+            return {"provider": provider, "label": label, "text": text, "failures": failures}
+    return {"provider": None, "label": None, "text": None, "failures": failures}
+
+
+# --- Card readings: Groq and Cloudflare take turns card by card ------------
+
+def card_provider_orders(start: int, count: int) -> list[tuple[str, str]]:
+    """(first choice, backup) for each card. start is the index in CARD_ROTATION of the first card."""
+    rotation = CARD_ROTATION
+    orders = []
+    for i in range(count):
+        primary = rotation[(start + i) % len(rotation)]
+        backup = rotation[(start + i + 1) % len(rotation)]
+        orders.append((primary, backup))
+    return orders
+
+
+def next_card_start(start: int) -> int:
+    """The next reading starts with whichever provider went second this time."""
+    return (start + 1) % len(CARD_ROTATION)
+
+
+def read_cards(prompts: list[str], start: int) -> list[dict]:
+    """One result per card: {"provider", "label", "text", "failures"}. Text is None when both failed."""
+    return [_run_chain(prompt, order) for prompt, order in zip(prompts, card_provider_orders(start, len(prompts)))]
+
+
+# --- Synthesis: first reading and second opinion ---------------------------
+
+_TAG_LINE = re.compile(r"^[\s*_`#>\-\[\(]*(?:tag\s*:\s*)?(SYNTHESIS|NONE)[\s*_`\]\).!:]*$", re.IGNORECASE)
+_TAG_INLINE = re.compile(r"[\s*_`\[\(]*\b(SYNTHESIS|NONE)\b[\s*_`\]\).!]*$")
+
+
+def parse_tag(text: str) -> tuple[str, str]:
+    """Split the hidden end tag from a reading. Returns (reading without tag, "SYNTHESIS" or "NONE").
+
+    The tag is read from the last line (any case) or from an all-caps last word.
+    A missing tag counts as SYNTHESIS.
+    """
+    body = (text or "").rstrip()
+    lines = body.split("\n")
+    if lines and _TAG_LINE.match(lines[-1].strip()):
+        tag = _TAG_LINE.match(lines[-1].strip()).group(1).upper()
+        return "\n".join(lines[:-1]).strip(), tag
+    match = _TAG_INLINE.search(body)
+    if match:
+        return body[: match.start()].strip(), match.group(1)
+    return body.strip(), "SYNTHESIS"
+
+
+def reviewer_chain(first_provider: str | None, chain: tuple[str, ...] | None = None) -> tuple[str, ...]:
+    """Providers for the second opinion: the ones after the first writer in the synthesis order,
+    wrapping round, and never the first writer itself."""
+    chain = tuple(chain or SYNTHESIS_CHAIN)
+    if first_provider not in chain:
+        return chain
+    i = chain.index(first_provider)
+    return tuple(p for p in chain[i + 1:] + chain[:i] if p != first_provider)
+
+
+def _context_lines(drawn, labels, meanings, intention: str, sky: dict | None) -> str:
+    lines = []
+    if sky:
+        if sky.get("date"):
+            lines.append(f"Today's date: {sky['date']}")
+        if sky.get("moon_phase") or sky.get("moon_sign"):
+            moon = " in ".join(p for p in (sky.get("moon_phase"), sky.get("moon_sign")) if p)
+            lines.append(f"Tonight's moon: {moon}")
+    lines.append(f"The reader's intention: {intention}" if intention else "The reader did not state an intention.")
+    blocks = []
+    for (card, reversed_card), position, meaning in zip(drawn, labels, meanings):
+        orientation = "reversed" if reversed_card else "upright"
+        blocks.append(f"{position} — {card['name']} ({orientation})\nMeaning: {meaning}")
+    return "\n".join(lines) + "\n\n" + "\n\n".join(blocks)
+
+
+_TAG_INSTRUCTION = (
+    "On a final line by itself, write only SYNTHESIS if the cards genuinely connect into one hopeful thread, "
+    "or NONE if they honestly do not."
+)
+
+
+def _synthesis_prompt(drawn, labels, meanings, intention: str, sky: dict | None = None) -> str:
+    """First reading. Placeholder prompt; tuning comes after beta testing."""
+    return (
+        "You are a reflective tarot guide for LunaTicK, a non-fatalistic app. "
+        "The reader has drawn three cards: what shaped this, what is present, and a helpful next step.\n\n"
+        + _context_lines(drawn, labels, meanings, intention, sky) + "\n\n"
+        "Look as hard as you honestly can for how these three cards connect into one hopeful story. "
+        "Find the silver lining in each card, the upside in the present, and one practical next step. "
+        "No pessimism, no predictions, no filler, and no 'the universe' or 'energy' talk. "
+        "If you honestly find no connecting thread, say so kindly and give what is useful from each card. "
+        "Plain prose, under 90 words.\n"
+        + _TAG_INSTRUCTION
+    )
+
+
+def _review_prompt(drawn, labels, meanings, intention: str, sky: dict | None, first_reading: str) -> str:
+    """Second opinion. Placeholder prompt; tuning comes after beta testing."""
+    return (
+        "You are a reflective tarot guide for LunaTicK, a non-fatalistic app. "
+        "Another AI wrote the reading below from these same three cards. You are reviewing its work.\n\n"
+        + _context_lines(drawn, labels, meanings, intention, sky) + "\n\n"
+        f"The other AI's reading:\n{first_reading}\n\n"
+        "Do you agree with it? Say why or why not. If you agree, develop it further. "
+        "If you do not, offer your own reading of how these cards connect. "
+        "No pessimism, no predictions, no filler. Plain prose, under 90 words.\n"
+        + _TAG_INSTRUCTION
+    )
+
+
+def first_reading(drawn, labels, meanings, intention: str, sky: dict | None = None) -> dict:
+    """Run the first synthesis. Returns the _run_chain dict plus "tag", with the tag removed from text."""
+    result = _run_chain(_synthesis_prompt(drawn, labels, meanings, intention, sky), SYNTHESIS_CHAIN)
+    result["tag"] = None
+    if result["text"]:
+        result["text"], result["tag"] = parse_tag(result["text"])
+    return result
+
+
+def second_opinion(first: dict, drawn, labels, meanings, intention: str, sky: dict | None = None) -> dict:
+    """Run the second opinion with a different provider from the first writer."""
+    prompt = _review_prompt(drawn, labels, meanings, intention, sky, first.get("text") or "")
+    result = _run_chain(prompt, reviewer_chain(first.get("provider")))
+    result["tag"] = None
+    if result["text"]:
+        result["text"], result["tag"] = parse_tag(result["text"])
+    return result
+
+
+def needs_auto_second_opinion(first: dict) -> bool:
+    return bool(first.get("text")) and first.get("tag") == "NONE"
 
 
 def _card_prompt(card: dict, reversed_card: bool, position: str, intention: str) -> str:
@@ -216,33 +418,6 @@ def _card_prompt(card: dict, reversed_card: bool, position: str, intention: str)
         "Do not use 'the universe' or 'energy' as filler. "
         "Do not tell the reader what WILL happen. Keep it under 55 words. "
         "Plain prose only — no markdown, no greeting, no labels."
-    )
-
-
-def _synthesis_prompt(
-    drawn: list[tuple[dict, bool]],
-    labels: list[str],
-    meanings: list[str],
-    intention: str,
-) -> str:
-    intention_line = f"The reader's intention: {intention}" if intention else "The reader did not state an intention."
-    card_blocks = []
-    for (card, reversed_card), position, meaning in zip(drawn, labels, meanings):
-        orientation = "reversed" if reversed_card else "upright"
-        card_blocks.append(
-            f"{position} — {card['name']} ({orientation})\nMeaning: {meaning}"
-        )
-    return (
-        "You are a reflective tarot guide for LunaTicK, a non-fatalistic app. "
-        "The reader has just drawn three cards. "
-        "Write one short closing paragraph (3-4 sentences) that weaves the three cards "
-        "into a single uplifting, credible reflection.\n\n"
-        f"{intention_line}\n\n"
-        + "\n\n".join(card_blocks) + "\n\n"
-        "Tone: warm, grounded, encouraging, non-fatalistic. Honest about challenges, open to possibilities. "
-        "Offer one clear, practical, hopeful direction the reader can carry with them. "
-        "No doom, no fear tactics, no fixed predictions. No 'the universe' or 'energy' filler. "
-        "Plain prose only — no markdown, no greeting, no labels. Under 90 words."
     )
 
 
@@ -303,6 +478,34 @@ def _build_reading_markdown(
         "Use it as a question to carry, not a verdict._"
     )
     return "\n".join(lines)
+
+
+_SYNTHESIS_STATE_KEYS = (
+    "tarot_synthesis_text",  # pre-framework key, cleared for warm sessions
+    "tarot_first_reading",
+    "tarot_second_opinion",
+    "tarot_second_failures",
+    "tarot_card_failures",
+)
+
+
+def _clear_synthesis_state() -> None:
+    for state_key in _SYNTHESIS_STATE_KEYS:
+        st.session_state.pop(state_key, None)
+
+
+def synthesis_markdown(first: dict | None, second: dict | None) -> str | None:
+    """Both readings, each labelled with the provider that wrote it, for the saved .md file."""
+    if not first or not first.get("text"):
+        return None
+    parts = [f"**First reading — {first['label']}**", first["text"]]
+    if second and second.get("text"):
+        parts += ["", f"**Second opinion — {second['label']}**", second["text"]]
+    return "\n".join(parts)
+
+
+def failure_message(failures: list[str]) -> str:
+    return "Didn't answer: " + "; ".join(failures) + "."
 
 
 def render_tarot() -> None:
@@ -393,12 +596,14 @@ def render_tarot() -> None:
                 "or written to disk, and they disappear when you refresh. "
                 "Without keys, you still get the full reading with the hand-authored card meanings."
             )
-            st.text_input("OpenRouter API key", type="password", key="tarot_key_openrouter",
-                          help="Used first for the three card readings.")
             st.text_input("Groq API key", type="password", key="tarot_key_groq",
-                          help="Used second for cards, second for the closing synthesis.")
-            st.text_input("Gemini API key", type="password", key="tarot_key_gemini",
-                          help="Used third for cards, first for the closing synthesis.")
+                          help="Takes turns with Cloudflare on the card readings; second in line for the synthesis.")
+            st.text_input("Cloudflare account ID", type="password", key="tarot_key_cloudflare_account_id",
+                          help="Cloudflare needs both the account ID and an API token with Workers AI permission.")
+            st.text_input("Cloudflare API token", type="password", key="tarot_key_cloudflare_api_token",
+                          help="Takes turns with Groq on the card readings; third in line for the synthesis.")
+            st.text_input("OpenRouter API key", type="password", key="tarot_key_openrouter",
+                          help="Used first for the closing synthesis (free models).")
 
         # --- 4. Reveal button -------------------------------------------------
         if len(selected_indices) == 3 and not st.session_state["tarot_grid_revealed"]:
@@ -412,7 +617,7 @@ def render_tarot() -> None:
                     "intention": intention.strip(),
                 }
                 st.session_state.pop("tarot_card_meanings", None)
-                st.session_state.pop("tarot_synthesis_text", None)
+                _clear_synthesis_state()
                 st.rerun()
 
         # --- 5. Revealed reading ---------------------------------------------
@@ -425,12 +630,20 @@ def render_tarot() -> None:
                 # Compute each card's meaning once per drawing.
                 if "tarot_card_meanings" not in st.session_state:
                     with st.spinner("Reading your cards..."):
-                        computed_meanings = []
-                        for (card, reversed_card), position in zip(drawn, labels):
-                            prompt = _card_prompt(card, reversed_card, position, reading.get("intention", ""))
-                            result = _chain(prompt, CARD_CHAIN)
-                            computed_meanings.append(result if result else _fallback_meaning(card, reversed_card))
-                        st.session_state["tarot_card_meanings"] = computed_meanings
+                        start = int(st.session_state.get("tarot_card_start", 0)) % len(CARD_ROTATION)
+                        prompts = [
+                            _card_prompt(card, reversed_card, position, reading.get("intention", ""))
+                            for (card, reversed_card), position in zip(drawn, labels)
+                        ]
+                        results = read_cards(prompts, start)
+                        st.session_state["tarot_card_start"] = next_card_start(start)
+                        st.session_state["tarot_card_meanings"] = [
+                            result["text"] if result["text"] else _fallback_meaning(card, reversed_card)
+                            for result, (card, reversed_card) in zip(results, drawn)
+                        ]
+                        st.session_state["tarot_card_failures"] = [
+                            line for result in results for line in result["failures"]
+                        ]
                 meanings = st.session_state["tarot_card_meanings"]
 
                 st.markdown("### Your revealed reading")
@@ -451,12 +664,49 @@ def render_tarot() -> None:
                     ):
                         with col:
                             _display_card(card, reversed_card, position, meaning_override=meaning)
+                card_failures = st.session_state.get("tarot_card_failures") or []
+                if card_failures:
+                    st.caption("Card readings: " + failure_message(card_failures)
+                               + " A card with no AI reading shows its written meaning.")
 
                 # --- Synthesis --------------------------------------------------
-                synthesis_text = st.session_state.get("tarot_synthesis_text")
-                if synthesis_text:
+                intention_text = reading.get("intention", "")
+                sky = st.session_state.get("tarot_sky")
+                first = st.session_state.get("tarot_first_reading")
+                second = st.session_state.get("tarot_second_opinion")
+                if first:
                     st.markdown("### Bringing the reading together")
-                    st.markdown(synthesis_text)
+                    st.markdown(f"**First reading** · {first['label']}")
+                    st.markdown(first["text"])
+                    if first.get("failures"):
+                        st.caption(failure_message(first["failures"]))
+                    if second:
+                        st.markdown(f"**Second opinion** · {second['label']}")
+                        st.markdown(second["text"])
+                        if second.get("failures"):
+                            st.caption(failure_message(second["failures"]))
+                    else:
+                        second_failures = st.session_state.get("tarot_second_failures")
+                        if second_failures is not None:
+                            st.warning(
+                                "A second opinion isn't available right now. "
+                                + (failure_message(second_failures) if second_failures
+                                   else "No other provider has a key set.")
+                            )
+                        if st.button(
+                            "Get a second opinion",
+                            use_container_width=True,
+                            key="tarot_second_opinion_button",
+                            help="A different AI reviews this reading and says whether it agrees.",
+                        ):
+                            with st.spinner("Getting a second opinion..."):
+                                result = second_opinion(first, drawn, labels, meanings, intention_text, sky)
+                            if result["text"]:
+                                st.session_state["tarot_second_opinion"] = result
+                                st.session_state.pop("tarot_second_failures", None)
+                            else:
+                                st.session_state["tarot_second_failures"] = result["failures"]
+                            st.rerun()
                 else:
                     if st.button(
                         "✨ Synthesize my reading",
@@ -465,21 +715,26 @@ def render_tarot() -> None:
                         key="tarot_synthesis_button",
                         help="Weave the three cards into one closing reflection.",
                     ):
-                        any_key = any(_get_key(provider) for provider in SYNTHESIS_CHAIN)
-                        if not any_key:
+                        if not any(_provider_ready(provider) for provider in SYNTHESIS_CHAIN):
                             st.warning("Add an API key above to synthesize your reading.")
                         else:
                             with st.spinner("Bringing your reading together..."):
-                                prompt = _synthesis_prompt(
-                                    drawn, labels, meanings, reading.get("intention", "")
-                                )
-                                synth = _chain(prompt, SYNTHESIS_CHAIN)
-                            if synth:
-                                st.session_state["tarot_synthesis_text"] = synth
+                                result = first_reading(drawn, labels, meanings, intention_text, sky)
+                            if result["text"]:
+                                st.session_state["tarot_first_reading"] = result
+                                if needs_auto_second_opinion(result):
+                                    with st.spinner("Getting a second opinion..."):
+                                        review = second_opinion(result, drawn, labels, meanings, intention_text, sky)
+                                    if review["text"]:
+                                        st.session_state["tarot_second_opinion"] = review
+                                    else:
+                                        st.session_state["tarot_second_failures"] = review["failures"]
                                 st.rerun()
                             else:
                                 st.warning(
-                                    "Synthesis is unavailable right now. Your three cards above still stand — try the button again in a moment."
+                                    "Synthesis is unavailable right now. Your three cards above still stand — "
+                                    "try the button again in a moment. "
+                                    + (failure_message(result["failures"]) if result["failures"] else "")
                                 )
 
                 st.info(
@@ -490,7 +745,10 @@ def render_tarot() -> None:
                 # --- Save reading -----------------------------------------------
                 md = _build_reading_markdown(
                     drawn, labels, reading.get("intention", ""), meanings,
-                    st.session_state.get("tarot_synthesis_text"),
+                    synthesis_markdown(
+                        st.session_state.get("tarot_first_reading"),
+                        st.session_state.get("tarot_second_opinion"),
+                    ),
                 )
                 st.download_button(
                     "📥 Save this reading (.md)",
@@ -507,7 +765,7 @@ def render_tarot() -> None:
                 st.session_state["tarot_grid_revealed"] = False
                 st.session_state.pop("tarot_selected_reading", None)
                 st.session_state.pop("tarot_card_meanings", None)
-                st.session_state.pop("tarot_synthesis_text", None)
+                _clear_synthesis_state()
                 st.rerun()
 
         with st.expander("Browse all 78 cards and their meanings"):
