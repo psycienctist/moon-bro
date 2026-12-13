@@ -22,6 +22,7 @@ import ephem
 import streamlit as st
 
 import auth
+import skyfield_astro
 import direct_messages
 import supabase_store
 
@@ -249,8 +250,10 @@ def _chart(dt_utc: datetime, lat: float | None = None, lon: float | None = None)
             phase_name, phase_emoji = phases[index][1], phases[index][2]
             break
 
-    moon_lon = math.degrees(float(ephem.Ecliptic(moon).lon)) % 360
-    sun_lon = math.degrees(float(ephem.Ecliptic(sun).lon)) % 360
+    # Signs use apparent geocentric longitudes on the ecliptic of date (the
+    # tropical frame). ephem.Ecliptic(body) defaulted to the J2000 ecliptic
+    # from a topocentric observer, which is off by up to ~1 degree.
+    sun_lon, moon_lon = _sun_moon_longitudes(dt_utc)
     moon_sign, moon_symbol = _sign_from_lon(moon_lon)
     sun_sign, sun_symbol = _sign_from_lon(sun_lon)
     out = {
@@ -268,19 +271,48 @@ def _chart(dt_utc: datetime, lat: float | None = None, lon: float | None = None)
     }
 
     if lat is not None and lon is not None:
-        try:
-            # Swiss Ephemeris is the reference calculation for the Ascendant.
-            jd_ut = swe.julday(
-                dt_utc.year, dt_utc.month, dt_utc.day,
-                dt_utc.hour + dt_utc.minute / 60 + dt_utc.second / 3600,
-            )
-            _cusps, ascmc = swe.houses_ex(jd_ut, float(lat), float(lon), b"P", 0)
-            ascendant = float(ascmc[0]) % 360.0
+        ascendant = _ascendant_longitude(dt_utc, float(lat), float(lon))
+        if ascendant is not None:
             rising_sign, rising_symbol = _sign_from_lon(ascendant)
             out.update({"has_rising": True, "rising_sign": rising_sign, "rising_symbol": rising_symbol})
-        except (TypeError, ValueError, OverflowError, swe.Error):
-            pass
     return out
+
+
+def _julday_ut(dt_utc: datetime) -> float:
+    return swe.julday(
+        dt_utc.year, dt_utc.month, dt_utc.day,
+        dt_utc.hour + dt_utc.minute / 60 + dt_utc.second / 3600,
+    )
+
+
+def _ecliptic_longitudes(dt_utc: datetime, names: tuple[str, ...]) -> dict[str, float]:
+    """Skyfield (JPL DE421) first; Swiss Ephemeris outside 1899-2053 or if Skyfield fails."""
+    found = skyfield_astro.ecliptic_longitudes(dt_utc, names)
+    if found:
+        return found
+    jd_ut = _julday_ut(dt_utc)
+    out = {}
+    for name in names:
+        values, _retflags, _ret_message = swe.calc_ut(jd_ut, _SWE_IDS[name], swe.FLG_SWIEPH)
+        out[name] = float(values[0]) % 360.0
+    return out
+
+
+def _sun_moon_longitudes(dt_utc: datetime) -> tuple[float, float]:
+    found = _ecliptic_longitudes(dt_utc, ("Sun", "Moon"))
+    return found["Sun"], found["Moon"]
+
+
+def _ascendant_longitude(dt_utc: datetime, lat: float, lon: float) -> float | None:
+    """Skyfield trig first; Swiss Ephemeris is the fallback and the test reference."""
+    found = skyfield_astro.ascendant_longitude(dt_utc, lat, lon)
+    if found is not None:
+        return found
+    try:
+        _cusps, ascmc = swe.houses_ex(_julday_ut(dt_utc), float(lat), float(lon), b"W", 0)
+        return float(ascmc[0]) % 360.0
+    except (TypeError, ValueError, OverflowError, swe.Error):
+        return None
 
 
 def init_cards_db() -> None:
@@ -693,6 +725,12 @@ def _render_card_css() -> None:
     .lunatick-birth-chart svg { display:block; width:100%; height:auto; }
     .astro-positions-table { margin:.45rem 0 .85rem; padding:.45rem; border:1px solid rgba(188,140,255,.32); border-radius:14px; background:linear-gradient(145deg,rgba(21,23,50,.88),rgba(8,13,27,.92)); box-shadow:inset 0 0 26px rgba(188,140,255,.06); }
     .astro-positions-table-row { display:grid; grid-template-columns:1fr 1fr; gap:.45rem; }
+    .astro-chart-legend { display:flex; flex-wrap:wrap; justify-content:center; gap:.4rem 1.1rem; margin:-.35rem 0 .7rem; color:#c9d1d9; font-size:.84rem; }
+    .astro-chart-legend > span { display:inline-flex; align-items:center; gap:.4rem; }
+    .astro-legend-natal { width:.75rem; height:.75rem; border-radius:50%; background:#C084FC; box-shadow:0 0 8px rgba(192,132,252,.7); }
+    .astro-legend-transit { width:.75rem; height:.75rem; border-radius:50%; border:2px solid #C084FC; background:rgba(5,8,17,.88); }
+    .astro-transit-row { border-style:dashed; }
+    .astro-house { color:#c9b6ff; font-size:.85rem; }
     .astro-position-row { margin:.2rem 0; padding:.58rem .68rem; min-height:3.35rem; border:1px solid rgba(188,140,255,.24); border-radius:10px; background:rgba(18,22,42,.74); color:#f0f6fc; line-height:1.35; }
     .astro-reading-card { margin:.65rem 0 .9rem; padding:.75rem .85rem; border:1px solid rgba(188,140,255,.35); border-radius:14px; background:linear-gradient(145deg,rgba(31,24,62,.78),rgba(9,14,28,.9)); box-shadow:inset 0 0 22px rgba(188,140,255,.08); }
     .astro-reading-kicker { color:#bc8cff; font-size:.62rem; font-weight:800; letter-spacing:1.6px; margin-bottom:.35rem; }
@@ -1258,6 +1296,13 @@ _DETAILED_PLANETS = (
     ("Saturn", swe.SATURN, "♄", "#9ba9bf"),
 )
 
+TRANSIT_ORB_DEGREES = 3.0
+_SWE_IDS = {
+    "Sun": swe.SUN, "Moon": swe.MOON, "Mercury": swe.MERCURY, "Venus": swe.VENUS,
+    "Mars": swe.MARS, "Jupiter": swe.JUPITER, "Saturn": swe.SATURN,
+    "Uranus": swe.URANUS, "Neptune": swe.NEPTUNE, "Pluto": swe.PLUTO,
+}
+
 _DETAILED_ASPECTS = (
     (0, "Conjunction", "☌", "#f6b73c"),
     (60, "Sextile", "⚹", "#66a8ff"),
@@ -1312,27 +1357,7 @@ def _detailed_birth_chart(profile: dict) -> dict | None:
         has_coordinates = _has_actual_coordinates(profile.get("lat"), profile.get("lon"))
         timezone_name = _timezone_for_coordinates(profile.get("lat"), profile.get("lon"))
         dt_utc = _local_to_utc(birth_date, profile.get("birth_time"), profile.get("utc_offset"), timezone_name)
-        jd_ut = swe.julday(
-            dt_utc.year,
-            dt_utc.month,
-            dt_utc.day,
-            dt_utc.hour + dt_utc.minute / 60 + dt_utc.second / 3600,
-        )
-        flags = swe.FLG_SWIEPH | swe.FLG_SPEED
-        positions = []
-        for name, planet_id, symbol, color in _DETAILED_PLANETS:
-            values, _retflags, _ret_message = swe.calc_ut(jd_ut, planet_id, flags)
-            longitude = float(values[0]) % 360.0
-            sign, sign_symbol = _sign_from_lon(longitude)
-            positions.append({
-                "name": name,
-                "symbol": symbol,
-                "color": color,
-                "longitude": longitude,
-                "sign": sign,
-                "sign_symbol": sign_symbol,
-                "degree": longitude % 30.0,
-            })
+        positions = _planet_positions(dt_utc)
 
         aspects = []
         for left_index, left in enumerate(positions):
@@ -1351,16 +1376,65 @@ def _detailed_birth_chart(profile: dict) -> dict | None:
 
         ascendant = None
         if has_coordinates:
-            try:
-                _cusps, ascmc = swe.houses_ex(jd_ut, float(profile["lat"]), float(profile["lon"]), b"P", 0)
-                asc_longitude = float(ascmc[0]) % 360.0
+            asc_longitude = _ascendant_longitude(dt_utc, float(profile["lat"]), float(profile["lon"]))
+            if asc_longitude is not None:
                 rising_sign, rising_symbol = _sign_from_lon(asc_longitude)
                 ascendant = {"longitude": asc_longitude, "sign": rising_sign, "symbol": rising_symbol}
-            except (TypeError, ValueError, OverflowError, swe.Error):
-                ascendant = None
+                # Whole Sign houses: the rising sign is the whole 1st house.
+                for item in positions:
+                    item["house"] = skyfield_astro.whole_sign_house(item["longitude"], asc_longitude)
         return {"positions": positions, "aspects": aspects, "ascendant": ascendant, "birth_date": birth_date}
     except (TypeError, ValueError, OverflowError, swe.Error):
         return None
+
+
+def _planet_positions(dt_utc: datetime) -> list[dict]:
+    """Sun through Saturn as chart rows (the existing chart's planet set)."""
+    names = tuple(name for name, _planet_id, _symbol, _color in _DETAILED_PLANETS)
+    longitudes = _ecliptic_longitudes(dt_utc, names)
+    positions = []
+    for name, _planet_id, symbol, color in _DETAILED_PLANETS:
+        longitude = longitudes[name]
+        sign, sign_symbol = _sign_from_lon(longitude)
+        positions.append({
+            "name": name,
+            "symbol": symbol,
+            "color": color,
+            "longitude": longitude,
+            "sign": sign,
+            "sign_symbol": sign_symbol,
+            "degree": longitude % 30.0,
+        })
+    return positions
+
+
+def _transit_comparison(chart: dict, now_utc: datetime | None = None) -> dict | None:
+    """Today's geocentric sky against the private natal chart (owner view only)."""
+    now_utc = now_utc or datetime.now(timezone.utc)
+    try:
+        transits = _planet_positions(now_utc)
+    except (TypeError, ValueError, OverflowError, KeyError, swe.Error):
+        return None
+    ascendant = chart.get("ascendant")
+    if ascendant:
+        for item in transits:
+            item["house"] = skyfield_astro.whole_sign_house(item["longitude"], ascendant["longitude"])
+    aspects = []
+    for transit in transits:
+        for natal in chart["positions"]:
+            raw_delta = abs(transit["longitude"] - natal["longitude"]) % 360.0
+            separation = min(raw_delta, 360.0 - raw_delta)
+            for angle, label, symbol, color in _DETAILED_ASPECTS:
+                orb = abs(separation - angle)
+                if orb <= TRANSIT_ORB_DEGREES:
+                    aspects.append({
+                        "transit": transit["name"], "natal": natal["name"],
+                        "transit_symbol": transit["symbol"], "natal_symbol": natal["symbol"],
+                        "label": label, "symbol": symbol, "color": color, "orb": orb,
+                    })
+                    break
+    aspects.sort(key=lambda item: item["orb"])
+    return {"positions": transits, "aspects": aspects, "as_of": now_utc}
 
 
 def _chart_point(longitude: float, radius: float, center: float = 320.0) -> tuple[float, float]:
@@ -1382,7 +1456,36 @@ def _chart_sector_path(start_longitude: float, end_longitude: float, outer: floa
     )
 
 
-def _birth_chart_svg(chart: dict) -> str:
+def _spread_longitudes(longitudes: list[float], min_gap: float = 8.0) -> list[float]:
+    """Display angles at least min_gap apart, each as close to its true degree as possible."""
+    if len(longitudes) < 2 or min_gap * len(longitudes) >= 360.0:
+        return list(longitudes)
+    order = sorted(range(len(longitudes)), key=lambda index: longitudes[index] % 360.0)
+    # Open the circle at the widest empty gap so clusters never wrap around 0.
+    values = [longitudes[index] % 360.0 for index in order]
+    gaps = [((values[(i + 1) % len(values)] - values[i]) % 360.0) for i in range(len(values))]
+    start = (gaps.index(max(gaps)) + 1) % len(values)
+    order = order[start:] + order[:start]
+    base = longitudes[order[0]] % 360.0
+    unwrapped = [((longitudes[index] % 360.0) - base) % 360.0 for index in order]
+    shown = list(unwrapped)
+    for _ in range(60):
+        moved = False
+        for i in range(1, len(shown)):
+            overlap = min_gap - (shown[i] - shown[i - 1])
+            if overlap > 1e-9:
+                shown[i - 1] -= overlap / 2
+                shown[i] += overlap / 2
+                moved = True
+        if not moved:
+            break
+    result = [0.0] * len(longitudes)
+    for index, value in zip(order, shown):
+        result[index] = (value + base) % 360.0
+    return result
+
+
+def _birth_chart_svg(chart: dict, transits: dict | None = None) -> str:
     """Render the owner-only SVG port of Emergent's BirthChart component."""
     view_size = 640.0
     center = view_size / 2
@@ -1390,6 +1493,10 @@ def _birth_chart_svg(chart: dict) -> str:
     sign_r = view_size * 0.39
     track_r = view_size * 0.30
     inner_r = view_size * 0.14
+    # With today's sky shown, natal bodies step inward so the outer transit ring
+    # sits between them and the zodiac band on the same wheel.
+    natal_r = track_r - 22 if transits else track_r
+    transit_r = sign_r - 21
     element_colors = {"Fire": "#EF4444", "Earth": "#10B981", "Air": "#60A5FA", "Water": "#A78BFA"}
     element_backgrounds = {"Fire": "rgba(239,68,68,0.24)", "Earth": "rgba(16,185,129,0.24)", "Air": "rgba(96,165,250,0.24)", "Water": "rgba(167,139,250,0.24)"}
     elements = {
@@ -1464,16 +1571,18 @@ def _birth_chart_svg(chart: dict) -> str:
         })
         position_by_name["Ascendant"] = marker_items[-1]
 
+    # Natal bodies use the same spreading as today's sky: each stays as close to its
+    # true degree as possible, far enough apart that a label never sits on a neighbour.
+    natal_gap = math.degrees(42.0 / natal_r)
+    natal_angles = _spread_longitudes([item["longitude"] for item in marker_items], min_gap=natal_gap)
     marker_state = []
-    for item in marker_items:
-        x, y = point(item["longitude"], track_r)
-        marker_state.append({"item": item, "x": x, "y": y})
-    for left_index in range(len(marker_state)):
-        for right_index in range(left_index + 1, len(marker_state)):
-            left = marker_state[left_index]
-            right = marker_state[right_index]
-            if math.hypot(left["x"] - right["x"], left["y"] - right["y"]) < 14:
-                right["x"], right["y"] = point(right["item"]["longitude"], track_r - 16)
+    for item, shown in zip(marker_items, natal_angles):
+        x, y = point(shown, natal_r)
+        moved = abs(((shown - item["longitude"] + 180.0) % 360.0) - 180.0) > 0.5
+        # Labels sit just outside each body along its own spoke, so stacked bodies
+        # on the sides of the wheel never have a label on top of a neighbour.
+        label_x, label_y = point(shown, natal_r + 21)
+        marker_state.append({"item": item, "x": x, "y": y, "moved": moved, "label_x": label_x, "label_y": label_y})
 
     aspect_lines = []
     for aspect in chart["aspects"][:8]:
@@ -1481,8 +1590,8 @@ def _birth_chart_svg(chart: dict) -> str:
         right = position_by_name.get(aspect["right"])
         if not left or not right:
             continue
-        x1, y1 = point(left["longitude"], track_r - 12)
-        x2, y2 = point(right["longitude"], track_r - 12)
+        x1, y1 = point(left["longitude"], natal_r - 12)
+        x2, y2 = point(right["longitude"], natal_r - 12)
         dash = " stroke-dasharray='4,3'" if aspect["label"] == "Square" else " stroke-dasharray='6,3'" if aspect["label"] == "Opposition" else ""
         aspect_lines.append(
             f"<line x1='{x1:.2f}' y1='{y1:.2f}' x2='{x2:.2f}' y2='{y2:.2f}' stroke='{aspect['color']}' stroke-width='4.8' opacity='0.08' filter='url(#birthChartPlanetBloom)'{dash}/>"
@@ -1497,18 +1606,58 @@ def _birth_chart_svg(chart: dict) -> str:
         font_size = 12 if item["name"] == "Ascendant" else 17
         halo_radius = 22 if item["name"] == "Ascendant" else 25
         dot_radius = 9 if item["name"] == "Ascendant" else 11
+        leader = ""
+        if marker["moved"]:
+            # Short leader from the exact degree (where aspect lines meet) to the nudged marker.
+            lx, ly = point(item["longitude"], natal_r - 12)
+            leader = (
+                f"<line x1='{lx:.2f}' y1='{ly:.2f}' x2='{x:.2f}' y2='{y:.2f}' stroke='{item['color']}' stroke-width='1' opacity='0.55'/>"
+                f"<circle cx='{lx:.2f}' cy='{ly:.2f}' r='2' fill='{item['color']}' opacity='0.8'/>"
+            )
         planet_nodes.append(
-            f"<g><circle cx='{x:.2f}' cy='{y:.2f}' r='{halo_radius + 8}' fill='{item['color']}' opacity='0.16' filter='url(#birthChartPlanetBloom)'/>"
+            f"<g>{leader}<circle cx='{x:.2f}' cy='{y:.2f}' r='{halo_radius + 8}' fill='{item['color']}' opacity='0.16' filter='url(#birthChartPlanetBloom)'/>"
             f"<circle cx='{x:.2f}' cy='{y:.2f}' r='{halo_radius}' fill='{item['color']}' opacity='0.18'/>"
             f"<circle cx='{x:.2f}' cy='{y:.2f}' r='{dot_radius + 2}' fill='{item['color']}' opacity='0.26' stroke='{item['color']}' stroke-width='1.4'/>"
             f"<circle cx='{x:.2f}' cy='{y:.2f}' r='{dot_radius}' fill='{item['color']}' opacity='0.98' stroke='rgba(255,255,255,0.64)' stroke-width='1.3'/>"
-            f"<text x='{x:.2f}' y='{y - (20 if item['name'] == 'Ascendant' else 18):.2f}' font-size='{font_size}' fill='{item['color']}' stroke='rgba(5,8,17,0.82)' stroke-width='1.8' paint-order='stroke' text-anchor='middle' font-weight='bold'>{html.escape(item['symbol'])}</text></g>"
+            f"<text x='{marker['label_x']:.2f}' y='{marker['label_y'] + (4 if item['name'] == 'Ascendant' else 6):.2f}' font-size='{font_size}' fill='{item['color']}' stroke='rgba(5,8,17,0.82)' stroke-width='1.8' paint-order='stroke' text-anchor='middle' font-weight='bold'>{html.escape(item['symbol'])}</text></g>"
         )
+
+    transit_ring = ""
+    transit_nodes = []
+    transit_lines = []
+    if transits:
+        transit_ring = (
+            f"<circle cx='{center:.0f}' cy='{center:.0f}' r='{transit_r:.2f}' fill='none' stroke='rgba(192,132,252,0.30)' stroke-width='0.9' stroke-dasharray='2,4'/>"
+            f"<circle cx='{center:.0f}' cy='{center:.0f}' r='{natal_r + 32:.2f}' fill='none' stroke='rgba(148,163,184,0.14)' stroke-width='0.8'/>"
+        )
+        display_angles = _spread_longitudes([item["longitude"] for item in transits["positions"]], min_gap=9.5)
+        for item, shown in zip(transits["positions"], display_angles):
+            tx, ty = point(shown, transit_r)
+            ex, ey = point(item["longitude"], sign_r - 2)
+            # A short leader keeps the exact degree readable when markers were spread apart.
+            transit_nodes.append(
+                f"<g><line x1='{ex:.2f}' y1='{ey:.2f}' x2='{tx:.2f}' y2='{ty:.2f}' stroke='{item['color']}' stroke-width='1' opacity='0.55'/>"
+                f"<circle cx='{tx:.2f}' cy='{ty:.2f}' r='23' fill='{item['color']}' opacity='0.10' filter='url(#birthChartPlanetBloom)'/>"
+                f"<circle cx='{tx:.2f}' cy='{ty:.2f}' r='17' fill='rgba(5,8,17,0.88)' stroke='{item['color']}' stroke-width='1.8'/>"
+                f"<text x='{tx:.2f}' y='{ty + 6.6:.2f}' font-size='19' fill='{item['color']}' text-anchor='middle' font-weight='bold'>{html.escape(item['symbol'])}</text></g>"
+            )
+        natal_by_name = {item["name"]: item for item in chart["positions"]}
+        transit_by_name = {item["name"]: (item, shown) for item, shown in zip(transits["positions"], display_angles)}
+        for aspect in transits["aspects"][:3]:
+            natal = natal_by_name.get(aspect["natal"])
+            transit_pair = transit_by_name.get(aspect["transit"])
+            if not natal or not transit_pair:
+                continue
+            x1, y1 = point(transit_pair[1], transit_r - 19)
+            x2, y2 = point(natal["longitude"], natal_r + 14)
+            transit_lines.append(
+                f"<line x1='{x1:.2f}' y1='{y1:.2f}' x2='{x2:.2f}' y2='{y2:.2f}' stroke='{aspect['color']}' stroke-width='1.1' opacity='0.55' stroke-dasharray='2,3'/>"
+            )
 
     center_label = sun["sign_symbol"] if sun else "✦"
     return f"""
     <div class='lunatick-birth-chart'>
-      <svg viewBox='0 0 {view_size:.0f} {view_size:.0f}' role='img' aria-label='Private LunaTicK birth chart'>
+      <svg viewBox='0 0 {view_size:.0f} {view_size:.0f}' role='img' aria-label='{'Private LunaTicK birth chart with the sky today' if transits else 'Private LunaTicK birth chart'}'>
         <defs>
           <radialGradient id='birthChartCenterGlow' cx='50%' cy='50%' r='50%'><stop offset='0%' stop-color='{brand_glow}' stop-opacity='0.46'/><stop offset='48%' stop-color='{brand_glow}' stop-opacity='0.18'/><stop offset='100%' stop-color='{brand_glow}' stop-opacity='0'/></radialGradient>
           <radialGradient id='birthChartOuterGlow' cx='50%' cy='50%' r='50%'><stop offset='76%' stop-color='transparent' stop-opacity='0'/><stop offset='94%' stop-color='{brand_glow}' stop-opacity='0.12'/><stop offset='100%' stop-color='{brand_glow}' stop-opacity='0.22'/></radialGradient>
@@ -1525,15 +1674,18 @@ def _birth_chart_svg(chart: dict) -> str:
         {''.join(ticks)}
         {''.join(zodiac_segments)}
         {''.join(f"<line x1='{point(i * 30.0, inner_r)[0]:.2f}' y1='{point(i * 30.0, inner_r)[1]:.2f}' x2='{point(i * 30.0, sign_r)[0]:.2f}' y2='{point(i * 30.0, sign_r)[1]:.2f}' stroke='rgba(148,163,184,0.12)' stroke-width='0.5'/>" for i in range(12))}
-        <circle cx='{center:.0f}' cy='{center:.0f}' r='{track_r + 16:.2f}' fill='none' stroke='rgba(148,163,184,0.10)' stroke-width='0.8'/>
-        <circle cx='{center:.0f}' cy='{center:.0f}' r='{track_r:.2f}' fill='none' stroke='rgba(148,163,184,0.13)' stroke-width='0.8' stroke-dasharray='3,3'/>
+        <circle cx='{center:.0f}' cy='{center:.0f}' r='{natal_r + 16:.2f}' fill='none' stroke='rgba(148,163,184,0.10)' stroke-width='0.8'/>
+        <circle cx='{center:.0f}' cy='{center:.0f}' r='{natal_r:.2f}' fill='none' stroke='rgba(148,163,184,0.13)' stroke-width='0.8' stroke-dasharray='3,3'/>
         {''.join(aspect_lines)}
         <circle cx='{center:.0f}' cy='{center:.0f}' r='{inner_r + 30:.2f}' fill='url(#birthChartCenterGlow)' opacity='0.78'/>
         <circle cx='{center:.0f}' cy='{center:.0f}' r='{inner_r + 11:.2f}' fill='none' stroke='rgba(192,132,252,0.28)' stroke-width='2.2'/>
         <circle cx='{center:.0f}' cy='{center:.0f}' r='{inner_r:.2f}' fill='url(#birthChartCenterMedallion)' stroke='rgba(245,231,255,0.72)' stroke-width='1.8'/>
         <circle cx='{center:.0f}' cy='{center:.0f}' r='{inner_r - 5:.2f}' fill='none' stroke='rgba(255,255,255,0.18)' stroke-width='1'/>
         <text x='{center:.0f}' y='{center + 18:.0f}' font-size='54' fill='#fffaff' stroke='rgba(77,24,118,0.48)' stroke-width='1.4' paint-order='stroke' text-anchor='middle' font-weight='bold'>{html.escape(center_label)}</text>
+        {transit_ring}
+        {''.join(transit_lines)}
         {''.join(planet_nodes)}
+        {''.join(transit_nodes)}
       </svg>
     </div>
     """
@@ -1568,6 +1720,30 @@ def _sign_traits_reading(chart: dict) -> str:
     return f"Your Sun sign is {sun['sign']}: { _SIGN_TRAITS.get(sun['sign'], 'distinctive and reflective') }. Your Moon in {moon['sign']} describes an emotional rhythm that deserves room to be heard.{rising_text}"
 
 
+def _render_transit_comparison(transits: dict, has_houses: bool) -> None:
+    """Today's positions beside the natal table, in the same card styling."""
+    st.markdown("##### Today's Sky vs. Your Chart")
+    cells = []
+    for item in transits["positions"]:
+        house = f" <span class='astro-house'>· your House {item['house']}</span>" if has_houses and item.get("house") else ""
+        cells.append(
+            f"<div class='astro-position-row astro-transit-row'><span style='color:{item['color']};font-size:1.45rem;line-height:1;'>{html.escape(item['symbol'])}</span> "
+            f"<strong>{html.escape(item['name'])} today</strong><br><span style='color:{sign_color(item['sign'])};'>{html.escape(item['sign_symbol'])} {html.escape(item['sign'])} {item['degree']:.1f}°</span>{house}</div>"
+        )
+    rows = []
+    for index in range(0, len(cells), 2):
+        right = cells[index + 1] if index + 1 < len(cells) else "<div></div>"
+        rows.append(f"<div class='astro-positions-table-row'>{cells[index]}{right}</div>")
+    st.markdown(f"<div class='astro-positions-table' role='table'>{''.join(rows)}</div>", unsafe_allow_html=True)
+    if transits["aspects"]:
+        st.caption(" · ".join(
+            f"{item['transit_symbol']} today {item['symbol']} your {item['natal_symbol']} {item['natal']} {item['label']}"
+            for item in transits["aspects"][:6]
+        ))
+    else:
+        st.caption("No close contacts between today's sky and your chart.")
+
+
 def render_birth_chart_and_horoscope(profile: dict) -> None:
     """Render detailed astrology only for the signed-in owner."""
     st.markdown("#### Your Birth Chart & Daily Horoscope")
@@ -1580,16 +1756,28 @@ def render_birth_chart_and_horoscope(profile: dict) -> None:
         st.warning("Your birth profile is saved, but the chart could not be calculated yet. Open Update private birth inputs below and save the confirmed birth details again.")
         return
     st.caption("Private owner view. Exact birth inputs remain server-side and are not included in shared Cosmic Cards.")
+    compare_today = st.toggle("Compare with today's sky", value=True, key="cosmic_compare_today")
+    transits = _transit_comparison(chart) if compare_today else None
     # Markdown HTML is intentionally used here instead of st.html so the SVG
     # remains visible on Streamlit versions that sanitize st.html containers.
-    st.markdown(_birth_chart_svg(chart), unsafe_allow_html=True)
+    if transits:
+        st.markdown(_birth_chart_svg(chart, transits), unsafe_allow_html=True)
+        st.markdown(
+            "<div class='astro-chart-legend'><span><span class='astro-legend-natal'></span>Inner ring · your birth chart</span>"
+            "<span><span class='astro-legend-transit'></span>Outer ring · the sky today</span></div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(_birth_chart_svg(chart), unsafe_allow_html=True)
 
     st.markdown("##### Planetary Positions")
     position_cells = []
     for item in chart["positions"]:
         position_cells.append(
             f"<div class='astro-position-row'><span style='color:{item['color']};font-size:1.45rem;line-height:1;'>{html.escape(item['symbol'])}</span> "
-            f"<strong>{html.escape(item['name'])}</strong><br><span style='color:{sign_color(item['sign'])};'>{html.escape(item['sign_symbol'])} {html.escape(item['sign'])} {item['degree']:.1f}°</span></div>"
+            f"<strong>{html.escape(item['name'])}</strong><br><span style='color:{sign_color(item['sign'])};'>{html.escape(item['sign_symbol'])} {html.escape(item['sign'])} {item['degree']:.1f}°</span>"
+            + (f" <span class='astro-house'>· House {item['house']}</span>" if item.get("house") else "")
+            + "</div>"
         )
     paired_rows = []
     for index in range(0, len(position_cells), 2):
@@ -1599,14 +1787,17 @@ def render_birth_chart_and_horoscope(profile: dict) -> None:
 
     ascendant = chart.get("ascendant")
     if ascendant:
-        st.caption(f"Rising / Ascendant: {ascendant['symbol']} {ascendant['sign']}")
+        st.caption(f"Rising / Ascendant: {ascendant['symbol']} {ascendant['sign']} {ascendant['longitude'] % 30.0:.1f}° · Whole Sign houses: {ascendant['sign']} is your 1st house.")
     else:
         st.info("Rising sign is unavailable until a confirmed birthplace and birth time are saved.")
+
+    if transits:
+        _render_transit_comparison(transits, has_houses=bool(ascendant))
 
     if chart["aspects"]:
         st.markdown("##### Key Aspects")
         aspect_text = " · ".join(
-            f"{item['symbol']} {item['left']}–{item['right']} {item['label']} ({item['orb']:.1f}° orb)"
+            f"{item['symbol']} {item['left']}–{item['right']} {item['label']}"
             for item in chart["aspects"][:8]
         )
         st.caption(aspect_text)
