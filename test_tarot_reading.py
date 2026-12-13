@@ -340,9 +340,176 @@ def test_saved_reading_labels_both_opinions():
     first = {"label": "OpenRouter (m)", "text": "one"}
     second = {"label": "Groq (g)", "text": "two"}
     md = tr.synthesis_markdown(first, second)
-    assert "**First reading — OpenRouter (m)**" in md and "**Second opinion — Groq (g)**" in md
+    assert "**First reading â OpenRouter (m)**" in md and "**Second opinion â Groq (g)**" in md
     assert tr.synthesis_markdown(first, None).count("Second opinion") == 0
     assert tr.synthesis_markdown(None, None) is None
+
+
+# --- Slot machine (fake AI only) ----------------------------------------------
+
+def test_pulls_never_repeat_a_card():
+    for _ in range(300):
+        slots = []
+        for _ in range(3):
+            slots = tr.pull_into_slots(slots)
+        assert len({name for name, _ in slots}) == 3
+    taken = [card["name"] for card in DECK[:75]]
+    remaining = {card["name"] for card in DECK[75:]}
+    for _ in range(50):
+        card, _rev = tr._pull_card(taken)
+        assert card["name"] in remaining
+
+
+def test_pulls_fill_slots_left_to_right_and_stop_at_three():
+    slots = tr.pull_into_slots([])
+    first = slots[0]
+    slots = tr.pull_into_slots(slots)
+    assert slots[0] == first and len(slots) == 2
+    second = slots[1]
+    slots = tr.pull_into_slots(slots)
+    assert slots[:2] == [first, second] and len(slots) == 3
+    assert tr.pull_into_slots(slots) == slots
+
+
+def test_reversed_chance_is_28_percent():
+    original = tr.random.random
+    try:
+        tr.random.random = lambda: 0.2799
+        assert tr._pull_card([])[1] is True
+        tr.random.random = lambda: 0.28
+        assert tr._pull_card([])[1] is False
+    finally:
+        tr.random.random = original
+    tr.random.seed(7)
+    share = sum(tr._pull_card([])[1] for _ in range(20000)) / 20000
+    tr.random.seed()
+    assert 0.26 < share < 0.30
+
+
+def test_third_pull_sets_reading_shape_and_one_card_reading_call():
+    fake = install()
+    state = {}
+    tr.record_pull(state, "ignored")
+    tr.record_pull(state, "ignored")
+    assert "tarot_selected_reading" not in state and state["tarot_selected_slot"] == 1
+    tr.record_pull(state, "  my intention  ")
+    reading = state["tarot_selected_reading"]
+    assert set(reading) == {"cards", "intention"} and reading["intention"] == "my intention"
+    assert reading["cards"] == state["tarot_slots"] and state["tarot_selected_slot"] == 2
+    assert state["tarot_cards_pending"] is True and fake.calls == []  # written meanings first
+    tr.run_card_readings(state)
+    assert fake.calls == ["groq", "cloudflare", "groq"]  # alternation unchanged
+    assert all(m.startswith("ok from") for m in state["tarot_card_meanings"])
+    tr.run_card_readings(state)
+    assert len(fake.calls) == 3  # runs once only
+
+
+def _finished_state():
+    state = {}
+    for _ in range(3):
+        tr.record_pull(state, "")
+    tr.run_card_readings(state)
+    return state
+
+
+def test_reroll_rotates_to_the_next_model_and_stops_after_three():
+    install()
+    state = _finished_state()
+    assert tr.run_synthesis(state)
+    writers = [state["tarot_synthesis_versions"][0]["first"]["label"]]
+    for _ in range(3):
+        assert tr.run_reroll(state)
+        writers.append(state["tarot_synthesis_versions"][-1]["first"]["label"])
+    assert writers == [f"OpenRouter ({OR1})", f"OpenRouter ({OR2})", f"OpenRouter ({OR3})",
+                       f"Groq ({tr.GROQ_MODEL})"]
+    assert state["tarot_reroll_count"] == 3 and not tr.can_reroll(state)
+    assert tr.run_reroll(state) is False and len(state["tarot_synthesis_versions"]) == 4
+    assert state["tarot_synthesis_view"] == 3  # newest shown; earlier versions kept
+
+
+def test_reroll_order_wraps_and_skips_the_last_writer():
+    models = tr.SYNTHESIS_MODELS
+    assert [p for p, _ in models] == ["openrouter"] * 3 + ["groq", "cloudflare"]
+    assert tr.reroll_order(4)[0] == models[0]
+    assert models[2] not in tr.reroll_order(2) and len(tr.reroll_order(2)) == len(models) - 1
+
+
+def test_reroll_moves_past_a_failing_model_and_failed_reroll_does_not_count():
+    install({OR2: 429})
+    state = _finished_state()
+    tr.run_synthesis(state)
+    assert tr.run_reroll(state)
+    assert state["tarot_synthesis_versions"][-1]["first"]["label"] == f"OpenRouter ({OR3})"
+    install({OR1: 500, OR2: 500, OR3: 500, "groq": 500, "cloudflare": 500})
+    assert tr.run_reroll(state) is False and state["tarot_reroll_count"] == 1
+
+
+def test_reroll_keeps_second_opinion_rules():
+    install({OR2: "No thread here.\nNONE"})
+    state = _finished_state()
+    tr.run_synthesis(state)
+    assert state["tarot_synthesis_versions"][0]["second"] is None  # SYNTHESIS: button, not automatic
+    tr.run_reroll(state)
+    version = state["tarot_synthesis_versions"][1]
+    assert version["first"]["tag"] == "NONE" and version["second"]["provider"] == "groq"  # automatic, different
+    tr.run_second_opinion(state, 0)
+    assert state["tarot_synthesis_versions"][0]["second"]["provider"] != "openrouter"
+
+
+def test_details_lists_models_and_failures_without_keys():
+    install({"groq": 429})
+    state = _finished_state()
+    tr.run_synthesis(state)
+    wrote, failed = tr.details_lines(state)
+    text = "\n".join(wrote + failed)
+    assert f"Card 1 (What shaped this): Cloudflare ({tr.CLOUDFLARE_MODEL})" in wrote
+    assert f"Synthesis: OpenRouter ({OR1})" in wrote
+    assert any("HTTP 429" in line for line in failed)
+    for secret in FAKE_KEYS.values():
+        assert secret not in text
+
+
+def test_export_and_import_round_trip_with_votes_and_versions():
+    install()
+    state = _finished_state()
+    tr.run_synthesis(state)
+    tr.run_reroll(state)
+    state["tarot_votes"] = {"card-0": "up", "syn-1": "down"}
+    md = tr.export_markdown(state)
+    assert "**Version 2**" in md and "_Your vote: ð_" in md and "first reading: ð" in md
+    raw = tr.export_json(state).encode()
+    for secret in FAKE_KEYS.values():
+        assert secret.encode() not in raw
+    restored = {}
+    tr.apply_imported_reading(restored, tr.parse_reading_file(raw))
+    for key in ("tarot_slots", "tarot_card_meanings", "tarot_votes", "tarot_reroll_count"):
+        assert restored[key] == state[key], key
+    assert restored["tarot_selected_reading"] == state["tarot_selected_reading"]
+    assert [v["first"]["text"] for v in restored["tarot_synthesis_versions"]] == \
+        [v["first"]["text"] for v in state["tarot_synthesis_versions"]]
+    for bad in (b"not json", b'{"format": "other"}',
+                b'{"format": "lunatick-tarot-reading", "reading": {"cards": [["Nope", false]]}}'):
+        try:
+            tr.parse_reading_file(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted a bad file")
+
+
+def test_reset_clears_the_reading():
+    install()
+    state = _finished_state()
+    tr.run_synthesis(state)
+    tr.reset_reading(state)
+    assert not any(key in state for key in tr._READING_STATE_KEYS)
+
+
+def test_grid_and_reveal_are_gone_and_keys_box_is_conditional():
+    src = (HERE / "tarot_reading.py").read_text(encoding="utf-8")
+    for gone in ("tarot_picker_grid", "Reveal my three cards", "Shuffle and draw again", "tarot_reveal_row"):
+        assert gone not in src, gone
+    assert "if not _secrets_have_keys():" in src
 
 
 if __name__ == "__main__":
