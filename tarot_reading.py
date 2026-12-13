@@ -943,7 +943,17 @@ _SLOT_CSS = (
 _MENU_CSS = (
     "<style>"
     ".st-key-tarot_page{position:relative}"
-    ".st-key-tarot_menu_toggle{position:absolute!important;top:0;right:0;width:auto!important;z-index:5}"
+    # The options trigger holds the top right corner of every page, so it reads
+    # as the same control in each tab bar. Its layout wrappers are flattened so
+    # the fixed overlay adds no height to the page.
+    ".st-key-tarot_menu_toggle{position:fixed!important;"
+    "top:calc(.9rem + env(safe-area-inset-top))!important;"
+    "right:calc(1rem + env(safe-area-inset-right))!important;"
+    "width:auto!important;z-index:1000002}"
+    ".stElementContainer:has(.st-key-tarot_menu_toggle),"
+    "[data-testid='stLayoutWrapper']:has(.st-key-tarot_menu_toggle),"
+    ".stElementContainer:has(.st-key-tarot_menu_row),"
+    "[data-testid='stLayoutWrapper']:has(.st-key-tarot_menu_row){display:contents!important}"
     ".st-key-tarot_menu_toggle button{"
         "align-items:center;background:#11161d!important;"
         "border:1px solid #2b3542!important;border-radius:10px!important;"
@@ -963,8 +973,18 @@ _MENU_CSS = (
         "background:linear-gradient(180deg,#9b4dff,#7420e0)!important;"
         "border-color:#a86bff!important;"
         "box-shadow:0 0 14px rgba(155,77,255,.55)!important}"
-    ".st-key-tarot_menu_row{flex-wrap:nowrap!important}"
-    ".st-key-tarot_menu_row button{min-height:2.1rem!important;padding:.1rem .55rem!important}"
+    # The row rolls out to the left of the trigger, one emoji-sized button each.
+    ".st-key-tarot_menu_row{position:fixed!important;"
+    "top:calc(.9rem + env(safe-area-inset-top))!important;"
+    "right:calc(3.7rem + env(safe-area-inset-right))!important;"
+    "width:auto!important;flex-wrap:nowrap!important;z-index:1000001}"
+    ".st-key-tarot_menu_row button{height:2.15rem!important;width:2.15rem!important;"
+    "min-height:2.15rem!important;min-width:2.15rem!important;"
+    "padding:0!important;font-size:1rem!important;border-radius:10px!important}"
+    # Popover triggers carry Streamlit's own dropdown caret; drop it so each
+    # button is only as wide as its emoji.
+    ".st-key-tarot_menu_row [data-testid='stPopover'] > button > svg,"
+    ".st-key-tarot_menu_row [data-testid='stButton'] > button > svg{display:none!important}"
     "@media (max-width:480px){"
     "[data-testid=\"stMainBlockContainer\"]:has(.st-key-tarot_page)"
     "{padding-left:.5rem!important;padding-right:.5rem!important}}"
@@ -1059,6 +1079,13 @@ def _render_top_bar() -> None:
         if st.button("🔄", key="tarot_new", help=icons["🔄"], disabled=not state.get("tarot_slots")):
             reset_reading(state)
             st.rerun()
+
+
+def render_options_menu() -> None:
+    """Fixed options trigger and its five menu buttons, shared by every page."""
+    st.markdown(_MENU_CSS, unsafe_allow_html=True)
+    _render_menu_toggle()
+    _render_top_bar()
 
 
 def _render_slots() -> None:
@@ -1176,15 +1203,12 @@ def _render_synthesis_controls() -> None:
 
 
 def render_tarot() -> None:
-    st.markdown(_MENU_CSS, unsafe_allow_html=True)
     page = st.container(key="tarot_page")
     with page:
         tarot_tab, private_tab = st.tabs(["Tarot", "Request"])
     with private_tab:
         reading_requests.render_reading_requests()
     with tarot_tab:
-        _render_menu_toggle()
-        _render_top_bar()
         st.markdown("## ✦ Tarot")
 
         intention = st.text_input(
