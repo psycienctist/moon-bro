@@ -2552,6 +2552,18 @@ elif current_page == "Community":
 elif current_page == "Reading Requests":
     reading_requests.render_reading_requests()
 elif current_page == "Tarot":
+    # Today's date and tonight's moon for the tarot synthesis prompt. Passed through
+    # session state so tarot_reading.py never imports app.py.
+    try:
+        _tarot_now = datetime.now(timezone.utc)
+        _tarot_sky = get_celestial_data(_tarot_now)
+        st.session_state["tarot_sky"] = {
+            "date": _tarot_now.astimezone(ZoneInfo("America/New_York")).strftime("%A, %B %-d, %Y"),
+            "moon_phase": _tarot_sky["phase_name"],
+            "moon_sign": _tarot_sky["moon_sign"],
+        }
+    except Exception:
+        st.session_state.pop("tarot_sky", None)
     tarot_reading.render_tarot()
 elif current_page == "Cosmic Cards":
     cosmic_cards.render_cosmic_cards_tab()
