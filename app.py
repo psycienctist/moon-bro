@@ -1652,6 +1652,32 @@ def render_tones():
 
         .control { min-width: 0; }
 
+        .binaural-line {
+          align-items: center;
+          display: flex;
+          gap: 0.45rem;
+          min-height: 2.45rem;
+        }
+
+        .binaural-toggle {
+          align-items: center;
+          color: var(--text);
+          cursor: pointer;
+          display: flex;
+          flex: 0 0 auto;
+          font-size: 0.78rem;
+          gap: 0.32rem;
+        }
+
+        .binaural-toggle input {
+          accent-color: var(--violet);
+          height: 1.05rem;
+          margin: 0;
+          width: 1.05rem;
+        }
+
+        .binaural-line input[type="number"][hidden] { display: none; }
+
         select,
         input[type="number"] {
           background: var(--panel-raised);
@@ -1767,7 +1793,7 @@ def render_tones():
       <main class="tone-space" aria-labelledby="tones-title">
         <div class="eyebrow">Lunatick sound space</div>
         <h1 id="tones-title">Healing tones</h1>
-        <p class="intro">Binaural sine tones stay steady by default. Pick a sequence only if you want the tone to shift, and set your listening level.</p>
+        <p class="intro">Sine tones stay steady by default. Pick a sequence only if you want the tone to shift, and set your listening level.</p>
 
         <span class="section-label">Tone presets</span>
         <div class="presets" aria-label="Tone presets">
@@ -1797,8 +1823,13 @@ def render_tones():
             <input id="frequency" type="number" min="100" max="1000" step="1" value="432" inputmode="numeric">
           </div>
           <div class="control">
-            <label class="section-label" for="beat">Beat difference (Hz)</label>
-            <input id="beat" type="number" min="0" max="20" step="0.01" value="7.83" inputmode="decimal">
+            <span class="section-label">Binaural (headphones)</span>
+            <div class="binaural-line">
+              <label class="binaural-toggle" for="binaural">
+                <input id="binaural" type="checkbox" role="switch" aria-checked="false"><span id="binaural-state">Off</span>
+              </label>
+              <input id="beat" type="number" min="0" max="20" step="0.01" value="7.83" inputmode="decimal" aria-label="Beat difference (Hz)" title="Beat difference (Hz)" hidden>
+            </div>
           </div>
           <div class="control">
             <label class="section-label" for="cycle-mode">Tone sequence</label>
@@ -1822,7 +1853,7 @@ def render_tones():
           <button id="stop" class="action stop" type="button" disabled>Stop tone</button>
         </div>
 
-        <p id="status" class="status" role="status" aria-live="polite" data-state="idle">Ready — Moon is selected for binaural sine playback.</p>
+        <p id="status" class="status" role="status" aria-live="polite" data-state="idle">Ready — Moon is selected for a steady sine tone.</p>
         <p class="note">For personal relaxation only. This feature is not medical treatment or a substitute for professional care.</p>
       </main>
 
@@ -1832,6 +1863,8 @@ def render_tones():
           const presetButtons = [...document.querySelectorAll(".preset")];
           const frequencyInput = document.getElementById("frequency");
           const beatInput = document.getElementById("beat");
+          const binauralInput = document.getElementById("binaural");
+          const binauralState = document.getElementById("binaural-state");
           const cycleModeSelect = document.getElementById("cycle-mode");
           const volume = document.getElementById("volume");
           const volumeValue = document.getElementById("volume-value");
@@ -1851,6 +1884,7 @@ def render_tones():
           let rightGain = null;
           let selectedFrequency = 432;
           let beatFrequency = 7.83;
+          let binauralOn = false;
           let shiftInterval = null;
           let sequenceIndex = presetFrequencies.indexOf(selectedFrequency);
           let sequenceDirection = 1;
@@ -1898,6 +1932,27 @@ def render_tones():
             shiftInterval = setInterval(shiftToNextPreset, AUTO_SHIFT_INTERVAL_MS);
           }
 
+          function rightFrequency() {
+            return binauralOn ? selectedFrequency + beatFrequency : selectedFrequency;
+          }
+
+          function announceStatus() {
+            const state = leftOsc && rightOsc ? "playing" : "idle";
+            const suffix = cycleModeSelect.value === "steady" ? "" : " Shifts every 11 seconds.";
+            const detail = binauralOn
+              ? `binaural sine — ${selectedPresetName(selectedFrequency)} (${selectedFrequency} Hz + ${beatFrequency} Hz beat, ${sequenceLabel()}). Use headphones.`
+              : `steady sine — ${selectedPresetName(selectedFrequency)} (${selectedFrequency} Hz, ${sequenceLabel()}).`;
+            setStatus(`${state === "playing" ? "Playing" : "Ready"} ${detail}${suffix}`, state);
+          }
+
+          function settleRightOsc() {
+            if (!(audioContext && rightOsc)) return;
+            const now = audioContext.currentTime;
+            rightOsc.frequency.cancelScheduledValues(now);
+            rightOsc.frequency.setValueAtTime(rightOsc.frequency.value, now);
+            rightOsc.frequency.setTargetAtTime(rightFrequency(), now, 0.03);
+          }
+
           function applyFrequency(freq, announce = true) {
             selectedFrequency = Math.min(1000, Math.max(100, Number(freq) || 432));
             frequencyInput.value = selectedFrequency;
@@ -1907,23 +1962,14 @@ def render_tones():
             if (audioContext && leftOsc && rightOsc) {
               const now = audioContext.currentTime;
               leftOsc.frequency.cancelScheduledValues(now);
+              leftOsc.frequency.setValueAtTime(leftOsc.frequency.value, now);
               leftOsc.frequency.exponentialRampToValueAtTime(selectedFrequency, now + GLIDE_DURATION_SECONDS);
               rightOsc.frequency.cancelScheduledValues(now);
-              rightOsc.frequency.exponentialRampToValueAtTime(
-                selectedFrequency + beatFrequency,
-                now + GLIDE_DURATION_SECONDS,
-              );
+              rightOsc.frequency.setValueAtTime(rightOsc.frequency.value, now);
+              rightOsc.frequency.exponentialRampToValueAtTime(rightFrequency(), now + GLIDE_DURATION_SECONDS);
             }
 
-            if (announce) {
-              const state = leftOsc && rightOsc ? "playing" : "idle";
-              const suffix = cycleModeSelect.value === "steady" ? "" : " Shifts every 11 seconds.";
-              setStatus(
-                `${state === "playing" ? "Playing" : "Ready"} binaural sine — ${selectedPresetName(selectedFrequency)} ` +
-                `(${selectedFrequency} Hz + ${beatFrequency} Hz beat, ${sequenceLabel()}).${suffix}`,
-                state,
-              );
-            }
+            if (announce) announceStatus();
           }
 
           function shiftToNextPreset() {
@@ -1967,7 +2013,7 @@ def render_tones():
             leftGain = null;
             rightGain = null;
             setPlayingUI(false);
-            setStatus("Tone stopped. Ready for binaural sine playback.");
+            setStatus(binauralOn ? "Tone stopped. Ready for binaural sine playback." : "Tone stopped. Ready for a steady sine tone.");
           }
 
           async function startTone() {
@@ -2007,7 +2053,7 @@ def render_tones():
               const rightPanner = audioContext.createStereoPanner();
               rightPanner.pan.value = 1;
               rightOsc.type = LOCKED_WAVEFORM;
-              rightOsc.frequency.setValueAtTime(selectedFrequency + beatFrequency, now);
+              rightOsc.frequency.setValueAtTime(rightFrequency(), now);
               rightGain.gain.setValueAtTime(0, now);
               rightGain.gain.linearRampToValueAtTime(currentGain(), now + 0.12);
               rightOsc.connect(rightGain);
@@ -2017,7 +2063,7 @@ def render_tones():
 
               startSequenceTimer();
               setPlayingUI(true);
-              applyFrequency(selectedFrequency);
+              announceStatus();
             } catch (error) {
               console.error("Unable to start tone", error);
               leftOsc = null;
@@ -2038,11 +2084,16 @@ def render_tones():
             const rawValue = Number(beatInput.value);
             beatFrequency = Math.min(20, Math.max(0, Number.isFinite(rawValue) ? rawValue : 7.83));
             beatInput.value = beatFrequency;
-            if (audioContext && rightOsc) {
-              rightOsc.frequency.cancelScheduledValues(audioContext.currentTime);
-              rightOsc.frequency.setTargetAtTime(selectedFrequency + beatFrequency, audioContext.currentTime, 0.03);
-            }
-            applyFrequency(selectedFrequency);
+            settleRightOsc();
+            announceStatus();
+          });
+          binauralInput.addEventListener("change", () => {
+            binauralOn = binauralInput.checked;
+            binauralInput.setAttribute("aria-checked", String(binauralOn));
+            binauralState.textContent = binauralOn ? "On" : "Off";
+            beatInput.hidden = !binauralOn;
+            settleRightOsc();
+            announceStatus();
           });
           cycleModeSelect.addEventListener("change", () => {
             sequenceIndex = presetFrequencies.indexOf(selectedFrequency);
@@ -2544,6 +2595,22 @@ def render_page_help(page_name: str) -> None:
 
 # Render one destination in the normal page body.
 current_page = st.session_state.nav_page
+
+# The profile side panel (identity, Log out, Personal Cosmic Profile) belongs to Home only.
+# Elsewhere, hide the panel and its top-left open control so it cannot stay stuck open,
+# and undo the desktop nav offsets that assume an open sidebar.
+if current_page != "Home":
+    st.html(
+        "<style>"
+        '[data-testid="stSidebar"],[data-testid="stExpandSidebarButton"],'
+        '[data-testid="stSidebarCollapsedControl"]{display:none!important}'
+        "@media (min-width:769px){"
+        '.stAppViewContainer:has([data-testid="stSidebar"][aria-expanded="true"]) .st-key-lunatick-bottom-nav'
+        "{left:0!important;right:0!important;width:100%!important}"
+        '.stAppViewContainer:has([data-testid="stSidebar"][aria-expanded="true"]) [class*="st-key-lunatick-home-logo"] [data-testid="stButton"]'
+        "{left:0!important;width:calc(100vw - 2.625rem)!important}}"
+        "</style>"
+    )
 
 if current_page == "Home":
     render_home()
