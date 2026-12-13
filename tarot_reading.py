@@ -6,11 +6,13 @@ Special:FilePath endpoint; internet access is needed to display the card images.
 from __future__ import annotations
 
 import random
+from datetime import datetime, timezone
 from urllib.parse import quote
+import requests
 import streamlit as st
 import reading_requests
 
-TAROT_MODULE_VERSION = "lunatick_tarot_v1"
+TAROT_MODULE_VERSION = "lunatick_tarot_v2"
 
 MAJORS = [
 ("The Fool","beginnings, openness, a leap of faith","recklessness, hesitation, or a need to check your footing","Approach the next step with curiosity, while giving yourself enough information to feel grounded."),
@@ -90,70 +92,217 @@ POSITIONS = {
     "Celtic Cross": ["Present situation", "The crossing influence", "The foundation", "Recent past", "What you are reaching toward", "Near-term direction", "Your stance", "Your environment", "Hopes and concerns", "A possible trajectory"],
 }
 
+# ---------------------------------------------------------------------------
+# LLM provider routing
+# ---------------------------------------------------------------------------
+CARD_CHAIN = ("openrouter", "groq", "gemini")
+SYNTHESIS_CHAIN = ("gemini", "groq", "openrouter")
+
+
+def _get_key(provider: str) -> str | None:
+    """Session-entered key first, then server fallback from secrets.toml."""
+    user_key = str(st.session_state.get(f"tarot_key_{provider}", "") or "").strip()
+    if user_key:
+        return user_key
+    try:
+        server_keys = st.secrets.get("tarot", {})
+        if server_keys:
+            server_key = str(server_keys.get(provider, "") or "").strip()
+            if server_key:
+                return server_key
+    except Exception:
+        pass
+    return None
+
+
+def _call_openrouter(prompt: str, key: str) -> str | None:
+    try:
+        response = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": "https://moonbro.streamlit.app/",
+                "X-Title": "LunaTicK",
+            },
+            json={
+                "model": "meta-llama/llama-3.1-8b-instruct:free",
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 320,
+                "temperature": 0.7,
+            },
+            timeout=12,
+        )
+        if response.status_code == 200:
+            return response.json()["choices"][0]["message"]["content"].strip()
+    except Exception:
+        return None
+    return None
+
+
+def _call_groq(prompt: str, key: str) -> str | None:
+    try:
+        response = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json={
+                "model": "llama-3.1-8b-instant",
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 320,
+                "temperature": 0.7,
+            },
+            timeout=12,
+        )
+        if response.status_code == 200:
+            return response.json()["choices"][0]["message"]["content"].strip()
+    except Exception:
+        return None
+    return None
+
+
+def _call_gemini(prompt: str, key: str) -> str | None:
+    try:
+        response = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={key}",
+            headers={"Content-Type": "application/json"},
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"maxOutputTokens": 320, "temperature": 0.7},
+            },
+            timeout=12,
+        )
+        if response.status_code == 200:
+            data = response.json()
+            return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception:
+        return None
+    return None
+
+
+def _try_provider(provider: str, prompt: str) -> str | None:
+    key = _get_key(provider)
+    if not key:
+        return None
+    if provider == "openrouter":
+        return _call_openrouter(prompt, key)
+    if provider == "groq":
+        return _call_groq(prompt, key)
+    if provider == "gemini":
+        return _call_gemini(prompt, key)
+    return None
+
+
+def _chain(prompt: str, chain: tuple[str, ...]) -> str | None:
+    """Try each provider once, in order. No retries within a provider."""
+    for provider in chain:
+        result = _try_provider(provider, prompt)
+        if result:
+            return result
+    return None
+
+
+def _card_prompt(card: dict, reversed_card: bool, position: str, intention: str) -> str:
+    orientation = "reversed" if reversed_card else "upright"
+    intention_line = f"The reader's intention: {intention}" if intention else "The reader did not state an intention."
+    return (
+        "You are a reflective tarot guide for LunaTicK, a non-fatalistic app. "
+        f"Write one short paragraph (2-3 sentences) interpreting this card for the reader.\n\n"
+        f"Card: {card['name']}\n"
+        f"Orientation: {orientation}\n"
+        f"Position in the spread: {position}\n"
+        f"{intention_line}\n\n"
+        "Tone: warm, grounded, and honest about challenges without doom, fear tactics, or fixed predictions. "
+        "Frame the card as a reflection prompt, not a forecast. "
+        "Do not use 'the universe' or 'energy' as filler. "
+        "Do not tell the reader what WILL happen. Keep it under 55 words. "
+        "Plain prose only — no markdown, no greeting, no labels."
+    )
+
+
+def _synthesis_prompt(
+    drawn: list[tuple[dict, bool]],
+    labels: list[str],
+    meanings: list[str],
+    intention: str,
+) -> str:
+    intention_line = f"The reader's intention: {intention}" if intention else "The reader did not state an intention."
+    card_blocks = []
+    for (card, reversed_card), position, meaning in zip(drawn, labels, meanings):
+        orientation = "reversed" if reversed_card else "upright"
+        card_blocks.append(
+            f"{position} — {card['name']} ({orientation})\nMeaning: {meaning}"
+        )
+    return (
+        "You are a reflective tarot guide for LunaTicK, a non-fatalistic app. "
+        "The reader has just drawn three cards. "
+        "Write one short closing paragraph (3-4 sentences) that weaves the three cards "
+        "into a single uplifting, credible reflection.\n\n"
+        f"{intention_line}\n\n"
+        + "\n\n".join(card_blocks) + "\n\n"
+        "Tone: warm, grounded, encouraging, non-fatalistic. Honest about challenges, open to possibilities. "
+        "Offer one clear, practical, hopeful direction the reader can carry with them. "
+        "No doom, no fear tactics, no fixed predictions. No 'the universe' or 'energy' filler. "
+        "Plain prose only — no markdown, no greeting, no labels. Under 90 words."
+    )
+
+
+def _fallback_meaning(card: dict, reversed_card: bool) -> str:
+    meaning = card["reversed"] if reversed_card else card["upright"]
+    return meaning.capitalize() + "."
+
+
 def _draw_cards(count: int) -> list[tuple[dict, bool]]:
     chosen = random.sample(DECK, count)
     return [(card, random.random() < 0.28) for card in chosen]
 
-def _display_card(card: dict, reversed_card: bool, position: str) -> None:
+
+def _display_card(
+    card: dict,
+    reversed_card: bool,
+    position: str,
+    meaning_override: str | None = None,
+) -> None:
     with st.container(border=True):
         st.markdown(f"**{position}**")
         st.markdown(f"### {card['name']}" + (" · Reversed" if reversed_card else ""))
         url = _image_url(card)
         if url:
             st.image(url, width=110)
-        meaning = card["reversed"] if reversed_card else card["upright"]
         st.caption("Reversed reading" if reversed_card else "Upright reading")
-        st.write(meaning.capitalize() + ".")
+        if meaning_override:
+            st.write(meaning_override)
+        else:
+            st.write(_fallback_meaning(card, reversed_card))
         st.write("**A constructive way forward:** " + card["advice"])
         st.caption("Keywords: " + card["keywords"])
 
-def _render_sample_reading() -> None:
-    """Show an illustrative reading immediately so first-time visitors understand the experience."""
-    st.markdown("### A sample reading")
-    st.caption("Illustrative example only — these cards were chosen for the demo, not drawn for you.")
-    sample = [
-        (DECK[[c["name"] for c in DECK].index("Justice")], False, "What shaped this"),
-        (DECK[[c["name"] for c in DECK].index("Six of Swords")], False, "What is present"),
-        (DECK[[c["name"] for c in DECK].index("Ten of Pentacles")], False, "A helpful next step"),
-    ]
-    cols = st.columns(3)
-    for col, (card, reversed_card, position) in zip(cols, sample):
-        with col:
-            _display_card(card, reversed_card, position)
-    st.markdown("**The story connecting these cards**")
-    st.write(
-        "Justice asks for a clear-eyed and fair look at what has happened. The Six of Swords "
-        "then points toward moving out of turbulence one manageable step at a time, even if "
-        "the transition is not instant. The Ten of Pentacles brings the focus to the kind of "
-        "stability, belonging, and long-term support you want to build. Together, the cards "
-        "suggest that honest reflection can help you move toward calmer ground and make choices "
-        "that serve your longer-term wellbeing. They do not guarantee an outcome; they offer "
-        "a useful question: what fair, practical choice would make your future feel more secure?"
-    )
 
-
-def _combine_three_cards(cards: list[tuple[dict, bool]], intention: str = "") -> str:
-    """Create a position-aware narrative rather than repeating generic card definitions."""
-    positions = POSITIONS["Three-card reflection"]
-    lines = []
-    for (card, reversed_card), position in zip(cards, positions):
-        meaning = card["reversed"] if reversed_card else card["upright"]
-        lines.append(f"**{position} — {card['name']}{' (reversed)' if reversed_card else ''}:** {meaning.capitalize()}.")
-    first, second, third = cards
-    first_meaning = first[0]["reversed"] if first[1] else first[0]["upright"]
-    second_meaning = second[0]["reversed"] if second[1] else second[0]["upright"]
-    third_meaning = third[0]["reversed"] if third[1] else third[0]["upright"]
-    intro = f"For your intention, **{intention}**, " if intention else ""
-    return (
-        intro + "read these cards as a connected reflection, not a fixed forecast. "
-        + "The first card invites you to examine the background and patterns that brought you here: "
-        + first_meaning + ". The second describes a theme worth noticing in the present: "
-        + second_meaning + ". The third offers a constructive direction to consider: "
-        + third_meaning + ". Taken together, the spread suggests looking honestly at what shaped the situation, "
-        "meeting the present without catastrophizing, and choosing one grounded action that supports the future "
-        "you want. Keep what fits your lived experience, question what does not, and let real-world evidence "
-        "guide important decisions."
+def _build_reading_markdown(
+    drawn: list[tuple[dict, bool]],
+    labels: list[str],
+    intention: str,
+    meanings: list[str],
+    synthesis: str | None,
+) -> str:
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    lines = [f"# LunaTicK Tarot Reading — {today}", ""]
+    if intention:
+        lines += [f"**Intention:** {intention}", ""]
+    for (card, reversed_card), position, meaning in zip(drawn, labels, meanings):
+        orientation = "Reversed" if reversed_card else "Upright"
+        lines.append(f"## {position} — {card['name']} ({orientation})")
+        lines.append(meaning)
+        lines.append("")
+    if synthesis:
+        lines.append("## Bringing the reading together")
+        lines.append(synthesis)
+        lines.append("")
+    lines.append("---")
+    lines.append(
+        "_Reflection, not fate: this reading is a symbolic prompt, not a prediction. "
+        "Use it as a question to carry, not a verdict._"
     )
+    return "\n".join(lines)
 
 
 def render_tarot() -> None:
@@ -163,23 +312,8 @@ def render_tarot() -> None:
     with tarot_tab:
         st.markdown("## ✦ Tarot")
         st.caption("A reflective reading for perspective—not a fixed prediction or a substitute for your own judgment.")
-        st.markdown(
-            "<div style='border:1px solid rgba(188,140,255,.4);border-radius:12px;padding:.8rem 1rem;margin:.4rem 0 1rem;background:linear-gradient(145deg,rgba(35,22,65,.55),rgba(5,7,10,.8));'>"
-            "<strong>Our reading promise</strong><br>Honest about challenges. Open to possibilities. No doom, fear tactics, or false certainty."
-            "</div>", unsafe_allow_html=True
-        )
-    
-        _render_sample_reading()
-        st.markdown("---")
-        st.markdown("### Choose your own three cards")
-        st.write("Browse the deck and select one card for each position. Your cards are revealed together when you are ready.")
-        intention = st.text_input(
-            "Optional question or intention", max_chars=240,
-            placeholder="What would be useful to reflect on?", key="tarot_intention_picker"
-        )
-        st.caption("You can leave this blank. Avoid entering private information you would not want saved in the app session.")
-    
-        # Shuffle the complete deck once per session; the grid shows identical backs until reveal.
+
+        # --- Session defaults -------------------------------------------------
         if "tarot_grid_order" not in st.session_state:
             st.session_state["tarot_grid_order"] = random.sample(DECK, len(DECK))
         if "tarot_grid_selected" not in st.session_state:
@@ -189,10 +323,11 @@ def render_tarot() -> None:
 
         labels = ["What shaped this", "What is present", "A helpful next step"]
         selected_indices = st.session_state["tarot_grid_selected"]
+
+        # --- 1. Card picker grid (top of page) --------------------------------
         st.caption(f"Cards selected: {len(selected_indices)} of 3")
         st.write("Tap any three face-down cards. Their identities stay hidden until you reveal your draw.")
 
-        # Six columns on desktop; CSS wraps into a larger three-column tap grid on phones.
         with st.container(key="tarot_picker_grid"):
             for start in range(0, len(DECK), 6):
                 cols = st.columns(6)
@@ -243,6 +378,29 @@ def render_tarot() -> None:
             + selected_animation_css +
             "</style>", unsafe_allow_html=True
         )
+
+        # --- 2. Intention input -----------------------------------------------
+        intention = st.text_input(
+            "Optional question or intention", max_chars=240,
+            placeholder="What would be useful to reflect on?", key="tarot_intention_picker"
+        )
+        st.caption("You can leave this blank. Avoid entering private information you would not want saved in the app session.")
+
+        # --- 3. API keys (session only) ---------------------------------------
+        with st.expander("🔑 Connect API keys (optional)"):
+            st.caption(
+                "Keys stay in this browser session only. They are never saved, logged, "
+                "or written to disk, and they disappear when you refresh. "
+                "Without keys, you still get the full reading with the hand-authored card meanings."
+            )
+            st.text_input("OpenRouter API key", type="password", key="tarot_key_openrouter",
+                          help="Used first for the three card readings.")
+            st.text_input("Groq API key", type="password", key="tarot_key_groq",
+                          help="Used second for cards, second for the closing synthesis.")
+            st.text_input("Gemini API key", type="password", key="tarot_key_gemini",
+                          help="Used third for cards, first for the closing synthesis.")
+
+        # --- 4. Reveal button -------------------------------------------------
         if len(selected_indices) == 3 and not st.session_state["tarot_grid_revealed"]:
             if st.button("Reveal my three cards", type="primary", use_container_width=True, key="tarot_reveal_grid"):
                 st.session_state["tarot_grid_revealed"] = True
@@ -253,13 +411,28 @@ def render_tarot() -> None:
                     ],
                     "intention": intention.strip(),
                 }
+                st.session_state.pop("tarot_card_meanings", None)
+                st.session_state.pop("tarot_synthesis_text", None)
                 st.rerun()
 
+        # --- 5. Revealed reading ---------------------------------------------
         if st.session_state["tarot_grid_revealed"]:
             reading = st.session_state.get("tarot_selected_reading")
             if reading:
                 lookup = {card["name"]: card for card in DECK}
                 drawn = [(lookup[name], reversed_card) for name, reversed_card in reading["cards"]]
+
+                # Compute each card's meaning once per drawing.
+                if "tarot_card_meanings" not in st.session_state:
+                    with st.spinner("Reading your cards..."):
+                        computed_meanings = []
+                        for (card, reversed_card), position in zip(drawn, labels):
+                            prompt = _card_prompt(card, reversed_card, position, reading.get("intention", ""))
+                            result = _chain(prompt, CARD_CHAIN)
+                            computed_meanings.append(result if result else _fallback_meaning(card, reversed_card))
+                        st.session_state["tarot_card_meanings"] = computed_meanings
+                meanings = st.session_state["tarot_card_meanings"]
+
                 st.markdown("### Your revealed reading")
                 st.markdown(
                     "<style>.st-key-tarot_reveal_row [data-testid=\"stHorizontalBlock\"]{flex-wrap:nowrap!important;gap:.45rem!important}"
@@ -273,23 +446,70 @@ def render_tarot() -> None:
                 )
                 with st.container(key="tarot_reveal_row"):
                     reveal_cols = st.columns(3, gap="small")
-                    for col, ((card, reversed_card), position) in zip(reveal_cols, zip(drawn, labels)):
+                    for col, ((card, reversed_card), position, meaning) in zip(
+                        reveal_cols, zip(drawn, labels, meanings)
+                    ):
                         with col:
-                            _display_card(card, reversed_card, position)
-                st.markdown("### Bringing the reading together")
-                st.markdown(_combine_three_cards(drawn, reading.get("intention", "")))
+                            _display_card(card, reversed_card, position, meaning_override=meaning)
+
+                # --- Synthesis --------------------------------------------------
+                synthesis_text = st.session_state.get("tarot_synthesis_text")
+                if synthesis_text:
+                    st.markdown("### Bringing the reading together")
+                    st.markdown(synthesis_text)
+                else:
+                    if st.button(
+                        "✨ Synthesize my reading",
+                        type="primary",
+                        use_container_width=True,
+                        key="tarot_synthesis_button",
+                        help="Weave the three cards into one closing reflection.",
+                    ):
+                        any_key = any(_get_key(provider) for provider in SYNTHESIS_CHAIN)
+                        if not any_key:
+                            st.warning("Add an API key above to synthesize your reading.")
+                        else:
+                            with st.spinner("Bringing your reading together..."):
+                                prompt = _synthesis_prompt(
+                                    drawn, labels, meanings, reading.get("intention", "")
+                                )
+                                synth = _chain(prompt, SYNTHESIS_CHAIN)
+                            if synth:
+                                st.session_state["tarot_synthesis_text"] = synth
+                                st.rerun()
+                            else:
+                                st.warning(
+                                    "Synthesis is unavailable right now. Your three cards above still stand — try the button again in a moment."
+                                )
+
                 st.info(
                     "Reflection, not fate: a difficult theme is not a sentence or a guarantee. "
                     "Use it as a prompt to prepare, seek support, set a boundary, or choose a different approach."
                 )
+
+                # --- Save reading -----------------------------------------------
+                md = _build_reading_markdown(
+                    drawn, labels, reading.get("intention", ""), meanings,
+                    st.session_state.get("tarot_synthesis_text"),
+                )
+                st.download_button(
+                    "📥 Save this reading (.md)",
+                    data=md,
+                    file_name=f"lunatick-reading-{datetime.now(timezone.utc).strftime('%Y%m%d')}.md",
+                    mime="text/markdown",
+                    use_container_width=True,
+                    key="tarot_save_reading",
+                )
+
             if st.button("Shuffle and draw again", use_container_width=True, key="tarot_grid_shuffle_again"):
                 st.session_state["tarot_grid_order"] = random.sample(DECK, len(DECK))
                 st.session_state["tarot_grid_selected"] = []
                 st.session_state["tarot_grid_revealed"] = False
                 st.session_state.pop("tarot_selected_reading", None)
+                st.session_state.pop("tarot_card_meanings", None)
+                st.session_state.pop("tarot_synthesis_text", None)
                 st.rerun()
 
         with st.expander("Browse all 78 cards and their meanings"):
             for card in DECK:
                 st.markdown(f"**{card['name']}** — {card['upright']}.")
-                st.caption("Reversed: " + card["reversed"] + ".")
