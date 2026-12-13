@@ -924,7 +924,10 @@ _SLOT_CSS = (
     ".st-key-tarot_slot_row [data-testid=\"stHorizontalBlock\"]>div[data-testid=\"column\"],"
     ".st-key-tarot_slot_row [data-testid=\"stHorizontalBlock\"]>div[data-testid=\"stColumn\"]"
     "{min-width:0!important;flex:1 1 0!important;width:33.333%!important}"
-    ".st-key-tarot_slot_row img{max-width:100%!important;height:auto!important;display:block;margin:0 auto}"
+    ".st-key-tarot_slot_row img{width:100%!important;max-width:100%!important;height:auto!important;"
+    "display:block;margin:0 auto;border-radius:6px}"
+    ".st-key-tarot_slot_row [data-testid=\"stImage\"],.st-key-tarot_slot_row [data-testid=\"stFullScreenFrame\"]"
+    "{width:100%!important}"
     ".st-key-tarot_slot_row [data-testid=\"stElementContainer\"]:has(button),"
     ".st-key-tarot_slot_row [data-testid=\"stButton\"]{width:100%!important}"
     ".st-key-tarot_slot_row button{min-height:58px!important;width:100%!important;padding:.3rem .25rem!important;"
@@ -933,6 +936,30 @@ _SLOT_CSS = (
     "white-space:normal!important;overflow-wrap:anywhere!important}"
     ".st-key-tarot_slot_row [data-testid=\"stCaptionContainer\"]{text-align:center;font-size:.7rem}"
     "</style>"
+)
+
+# The ☰ toggle sits in the tab row, top right (it lives in the Tarot tab, so it only shows there).
+# On narrow phones the side padding is trimmed, only while the Tarot page is on screen.
+_MENU_CSS = (
+    "<style>"
+    ".st-key-tarot_page{position:relative}"
+    ".st-key-tarot_menu_toggle{position:absolute!important;top:0;right:0;width:auto!important;z-index:5}"
+    ".st-key-tarot_menu_toggle button{min-height:2.1rem!important;padding:.1rem .6rem!important}"
+    ".st-key-tarot_menu_row{flex-wrap:nowrap!important}"
+    ".st-key-tarot_menu_row button{min-height:2.1rem!important;padding:.1rem .55rem!important}"
+    "@media (max-width:480px){"
+    "[data-testid=\"stMainBlockContainer\"]:has(.st-key-tarot_page)"
+    "{padding-left:.5rem!important;padding-right:.5rem!important}}"
+    "</style>"
+)
+
+# The five menu buttons: (icon, hover/long-press tooltip).
+MENU_ITEMS = (
+    ("🃏", "Browse all 78 cards"),
+    ("⬆️", "Export this reading"),
+    ("⬇️", "Import a saved reading"),
+    ("ℹ️", "Details: which AI wrote what"),
+    ("🔄", "New reading: clear this one and start again"),
 )
 
 
@@ -952,14 +979,27 @@ def _vote_buttons(vote_key: str) -> None:
                 st.rerun()
 
 
+def _render_menu_toggle() -> None:
+    state = st.session_state
+    with st.container(key="tarot_menu_toggle"):
+        is_open = bool(state.get("tarot_menu_open"))
+        if st.button("☰", key="tarot_menu_button", help="Close menu" if is_open else "Menu",
+                     type="primary" if is_open else "secondary"):
+            state["tarot_menu_open"] = not is_open
+            st.rerun()
+
+
 def _render_top_bar() -> None:
     state = st.session_state
-    with st.container(horizontal=True, gap="small", key="tarot_top_bar"):
-        with st.popover("🃏 Browse all 78"):
+    if not state.get("tarot_menu_open"):
+        return
+    icons = dict(MENU_ITEMS)
+    with st.container(horizontal=True, gap="small", key="tarot_menu_row"):
+        with st.popover("🃏", help=icons["🃏"]):
             with st.container(height=360):
                 for card in DECK:
                     st.markdown(f"**{card['name']}** — {card['upright']}.")
-        with st.popover("⬇ Export"):
+        with st.popover("⬆️", help=icons["⬆️"]):
             if state.get("tarot_selected_reading"):
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
                 st.download_button("Reading to keep (.md)", data=export_markdown(state),
@@ -971,7 +1011,7 @@ def _render_top_bar() -> None:
                 st.caption("The .md file is easy to read. The .json file opens the reading again with Import.")
             else:
                 st.caption("Draw three cards to export a reading.")
-        with st.popover("⬆ Import"):
+        with st.popover("⬇️", help=icons["⬇️"]):
             uploaded = st.file_uploader("Open a reading you exported (.json)", type=["json"],
                                         key="tarot_import_file")
             if uploaded is not None:
@@ -987,7 +1027,7 @@ def _render_top_bar() -> None:
                         st.rerun()
                 else:
                     st.caption("Reading opened.")
-        with st.popover("ⓘ Details"):
+        with st.popover("ℹ️", help=icons["ℹ️"]):
             wrote, failed = details_lines(state)
             st.caption("Which AI wrote each part of this reading.")
             if wrote:
@@ -997,6 +1037,10 @@ def _render_top_bar() -> None:
             if failed:
                 st.markdown("**Didn't answer**")
                 st.markdown("\n".join(f"- {line}" for line in failed))
+        # Same behaviour as the old "↻ New" under the cards; greyed out until a card is pulled.
+        if st.button("🔄", key="tarot_new", help=icons["🔄"], disabled=not state.get("tarot_slots")):
+            reset_reading(state)
+            st.rerun()
 
 
 def _render_slots() -> None:
@@ -1013,7 +1057,7 @@ def _render_slots() -> None:
                     name, reversed_card = slots[index]
                     url = _image_url(_CARD_LOOKUP[name])
                     if url:
-                        st.image(url, width=56)
+                        st.image(url, width="stretch")
                     label = name + (" ↺" if reversed_card else "")
                     if st.button(label, key=f"tarot_slot_{index}", help=SLOT_LABELS[index], width="stretch",
                                  type="primary" if (card_mode and index == selected) else "secondary"):
@@ -1039,10 +1083,6 @@ def _render_lever(intention: str) -> None:
                          help="Weave the three cards into one closing reflection."):
                 with st.spinner("Bringing your reading together..."):
                     run_synthesis(state)
-                st.rerun()
-        if slots:
-            if st.button("↻ New", key="tarot_new", help="Clear this reading and start again."):
-                reset_reading(state)
                 st.rerun()
     if state.get("tarot_synthesis_error"):
         st.warning(state["tarot_synthesis_error"])
@@ -1118,14 +1158,17 @@ def _render_synthesis_controls() -> None:
 
 
 def render_tarot() -> None:
-    tarot_tab, private_tab = st.tabs(["Tarot", "Community Requests"])
+    st.markdown(_MENU_CSS, unsafe_allow_html=True)
+    page = st.container(key="tarot_page")
+    with page:
+        tarot_tab, private_tab = st.tabs(["Tarot", "Request"])
     with private_tab:
         reading_requests.render_reading_requests()
     with tarot_tab:
+        _render_menu_toggle()
+        _render_top_bar()
         st.markdown("## ✦ Tarot")
         st.caption("A reflective reading for perspective—not a fixed prediction or a substitute for your own judgment.")
-
-        _render_top_bar()
 
         intention = st.text_input(
             "Optional question or intention", max_chars=240,
