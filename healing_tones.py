@@ -296,8 +296,8 @@ TONE_GENERATOR_HTML = r"""
     </div>
 
     <div class="mode-toggle" role="group" aria-label="Audio mode">
-      <button id="mode-standard" class="active" type="button" aria-pressed="true">Standard</button>
-      <button id="mode-binaural" type="button" aria-pressed="false">Binaural (Headphones)</button>
+      <button id="mode-standard" class="active" type="button" aria-pressed="true">Continuous tone</button>
+      <button id="mode-binaural" type="button" aria-pressed="false">Binaural beats</button>
     </div>
 
     <div class="controls">
@@ -314,6 +314,7 @@ TONE_GENERATOR_HTML = r"""
         <select id="waveform">
           <option value="sine">Sine — pure</option>
           <option value="triangle">Triangle — warm</option>
+          <option value="square">Square — hollow</option>
           <option value="sawtooth">Sawtooth — bright</option>
         </select>
       </div>
@@ -499,7 +500,7 @@ TONE_GENERATOR_HTML = r"""
         if (isPlaying()) stopAll();
         setStatus(binaural
           ? `Binaural mode. Beat set to ${beatFrequency} Hz. Use headphones.`
-          : "Standard mode. Select a frequency.");
+          : "Continuous tone mode. Select a frequency.");
       }
 
       presetButtons.forEach(button => {
