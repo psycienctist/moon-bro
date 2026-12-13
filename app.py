@@ -963,15 +963,17 @@ LUNATICK_CSS = """
         transform: scale(0.93);
     }
 
+    /* Help sits in the bottom strip, directly left of the Settings gear,
+       at the gear's 2.625rem size, on top of the Home logo's right end. */
     [class*="st-key-lunatick-page-help-button"] [data-testid="stButton"] {
         position: fixed !important;
-        top: calc(0.9rem + env(safe-area-inset-top)) !important;
-        right: calc(2rem + env(safe-area-inset-right)) !important;
+        bottom: 0 !important;
+        left: calc(50vw - 2.625rem) !important;
         /* Streamlit's transparent header sits at z-index 999990. The Help
            trigger must be above it for physical taps, not only DOM clicks. */
         z-index: 1000001 !important;
-        width: 2.15rem !important;
-        height: 2.15rem !important;
+        width: 2.625rem !important;
+        height: 2.625rem !important;
         margin: 0 !important;
         padding: 0 !important;
         pointer-events: auto !important;
@@ -988,14 +990,14 @@ LUNATICK_CSS = """
         font-family: 'Orbitron', sans-serif;
         font-size: 0.92rem !important;
         font-weight: 900;
-        height: 2.15rem !important;
+        height: 2.625rem !important;
         justify-content: center;
         line-height: 1;
         min-height: 0 !important;
         padding: 0 !important;
         pointer-events: auto !important;
         transition: border-color 180ms ease, background 180ms ease, box-shadow 180ms ease, transform 180ms ease;
-        width: 2.15rem !important;
+        width: 2.625rem !important;
     }
 
     [class*="st-key-lunatick-page-help-button"] [data-testid="stButton"] button:hover,
@@ -1086,8 +1088,8 @@ LUNATICK_CSS = """
         }
 
         [class*="st-key-lunatick-page-help-button"] [data-testid="stButton"] {
-            top: calc(0.9rem + env(safe-area-inset-top)) !important;
-            right: calc(1.25rem + env(safe-area-inset-right)) !important;
+            bottom: 0 !important;
+            left: calc(50vw - 2.625rem) !important;
         }
 
         [class*="st-key-lunatick-page-help-popover"] {
@@ -1096,6 +1098,13 @@ LUNATICK_CSS = """
             width: calc(100vw - 2.5rem) !important;
             max-height: calc(100dvh - 10.25rem - env(safe-area-inset-bottom)) !important;
             padding: 0.75rem !important;
+        }
+    }
+
+    /* Desktop: the gear moves to the far right, so Help follows it. */
+    @media (min-width: 769px) {
+        [class*="st-key-lunatick-page-help-button"] [data-testid="stButton"] {
+            left: calc(100vw - 5.25rem) !important;
         }
     }
 
@@ -1630,6 +1639,11 @@ def render_tones():
           border-color: var(--violet);
         }
 
+        .tone-space[data-playing="true"] .preset[aria-pressed="true"] {
+          border-color: var(--mint);
+          box-shadow: 0 0 0 1px var(--mint);
+        }
+
         .preset-name {
           display: block;
           font-size: 0.78rem;
@@ -1651,6 +1665,10 @@ def render_tones():
         }
 
         .control { min-width: 0; }
+
+        .control-wide { grid-column: 1 / -1; }
+
+        .transition-label { flex: 0 0 auto; margin-bottom: 0; }
 
         .binaural-line {
           align-items: center;
@@ -1846,6 +1864,13 @@ def render_tones():
               <output id="volume-value" for="volume">6%</output>
             </div>
           </div>
+          <div class="control control-wide">
+            <div class="volume-line">
+              <label class="section-label transition-label" for="transition">Transition</label>
+              <input id="transition" type="range" min="0" max="2.5" value="2.5" step="0.25" aria-describedby="transition-value">
+              <output id="transition-value" for="transition">2.5 s</output>
+            </div>
+          </div>
         </div>
 
         <div class="actions">
@@ -1868,13 +1893,15 @@ def render_tones():
           const cycleModeSelect = document.getElementById("cycle-mode");
           const volume = document.getElementById("volume");
           const volumeValue = document.getElementById("volume-value");
+          const transitionInput = document.getElementById("transition");
+          const transitionValue = document.getElementById("transition-value");
+          const toneSpace = document.querySelector(".tone-space");
           const startButton = document.getElementById("start");
           const stopButton = document.getElementById("stop");
           const status = document.getElementById("status");
 
           const LOCKED_WAVEFORM = "sine";
           const AUTO_SHIFT_INTERVAL_MS = 11000;
-          const GLIDE_DURATION_SECONDS = 2.5;
           const presetFrequencies = [174, 285, 432, 528, 639, 741];
 
           let audioContext = null;
@@ -1888,6 +1915,7 @@ def render_tones():
           let shiftInterval = null;
           let sequenceIndex = presetFrequencies.indexOf(selectedFrequency);
           let sequenceDirection = 1;
+          let starting = false;
 
           function setStatus(message, state = "idle") {
             status.textContent = message;
@@ -1906,6 +1934,27 @@ def render_tones():
           function setPlayingUI(isPlaying) {
             startButton.disabled = isPlaying;
             stopButton.disabled = !isPlaying;
+            toneSpace.dataset.playing = String(isPlaying);
+          }
+
+          function glideSeconds() {
+            const raw = Number(transitionInput.value);
+            return Number.isFinite(raw) ? Math.min(2.5, Math.max(0, raw)) : 2.5;
+          }
+
+          function updateTransitionLabel() {
+            const seconds = glideSeconds();
+            transitionValue.textContent = seconds === 0 ? "Instant" : `${seconds} s`;
+          }
+
+          function moveOsc(osc, target, now, seconds) {
+            osc.frequency.cancelScheduledValues(now);
+            if (seconds <= 0) {
+              osc.frequency.setValueAtTime(target, now);
+              return;
+            }
+            osc.frequency.setValueAtTime(osc.frequency.value, now);
+            osc.frequency.exponentialRampToValueAtTime(target, now + seconds);
           }
 
           function updateVolumeLabel() {
@@ -1961,12 +2010,9 @@ def render_tones():
 
             if (audioContext && leftOsc && rightOsc) {
               const now = audioContext.currentTime;
-              leftOsc.frequency.cancelScheduledValues(now);
-              leftOsc.frequency.setValueAtTime(leftOsc.frequency.value, now);
-              leftOsc.frequency.exponentialRampToValueAtTime(selectedFrequency, now + GLIDE_DURATION_SECONDS);
-              rightOsc.frequency.cancelScheduledValues(now);
-              rightOsc.frequency.setValueAtTime(rightOsc.frequency.value, now);
-              rightOsc.frequency.exponentialRampToValueAtTime(rightFrequency(), now + GLIDE_DURATION_SECONDS);
+              const seconds = glideSeconds();
+              moveOsc(leftOsc, selectedFrequency, now, seconds);
+              moveOsc(rightOsc, rightFrequency(), now, seconds);
             }
 
             if (announce) announceStatus();
@@ -2021,6 +2067,9 @@ def render_tones():
               setStatus("This browser does not support the Web Audio API.", "error");
               return;
             }
+            if (starting) return;
+            starting = true;
+            startButton.disabled = true;
 
             try {
               if (!audioContext || audioContext.state === "closed") {
@@ -2062,9 +2111,11 @@ def render_tones():
               rightOsc.start();
 
               startSequenceTimer();
+              starting = false;
               setPlayingUI(true);
               announceStatus();
             } catch (error) {
+              starting = false;
               console.error("Unable to start tone", error);
               leftOsc = null;
               rightOsc = null;
@@ -2076,7 +2127,22 @@ def render_tones():
           }
 
           presetButtons.forEach((button) => {
-            button.addEventListener("click", () => applyFrequency(Number(button.dataset.frequency)));
+            button.addEventListener("click", () => {
+              const freq = Number(button.dataset.frequency);
+              if (starting) {
+                applyFrequency(freq);
+                return;
+              }
+              const playing = Boolean(leftOsc && rightOsc);
+              if (playing && freq === selectedFrequency) {
+                stopTone();
+              } else if (playing) {
+                applyFrequency(freq);
+              } else {
+                applyFrequency(freq, false);
+                startTone();
+              }
+            });
           });
 
           frequencyInput.addEventListener("change", () => applyFrequency(frequencyInput.value));
@@ -2113,6 +2179,7 @@ def render_tones():
               rightGain.gain.setTargetAtTime(gain, audioContext.currentTime, 0.025);
             }
           });
+          transitionInput.addEventListener("input", updateTransitionLabel);
           startButton.addEventListener("click", startTone);
           stopButton.addEventListener("click", stopTone);
 
