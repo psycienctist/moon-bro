@@ -1168,13 +1168,12 @@ def render_tarot() -> None:
         _render_menu_toggle()
         _render_top_bar()
         st.markdown("## ✦ Tarot")
-        st.caption("A reflective reading for perspective—not a fixed prediction or a substitute for your own judgment.")
 
         intention = st.text_input(
             "Optional question or intention", max_chars=240,
-            placeholder="What would be useful to reflect on?", key="tarot_intention_picker"
+            placeholder="What would be useful to reflect on?", key="tarot_intention_picker",
+            label_visibility="collapsed"
         )
-        st.caption("You can leave this blank. Avoid entering private information you would not want saved in the app session.")
 
         _render_slots()
         _render_lever(intention)
@@ -1204,9 +1203,5 @@ def render_tarot() -> None:
                 st.text_input("OpenRouter API key", type="password", key="tarot_key_openrouter",
                               help="Used first for the closing synthesis (free models).")
 
-        st.info(
-            "Reflection, not fate: a difficult theme is not a sentence or a guarantee. "
-            "Use it as a prompt to prepare, seek support, set a boundary, or choose a different approach."
-        )
 
 
