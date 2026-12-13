@@ -1767,7 +1767,7 @@ def render_tones():
       <main class="tone-space" aria-labelledby="tones-title">
         <div class="eyebrow">Lunatick sound space</div>
         <h1 id="tones-title">Healing tones</h1>
-        <p class="intro">Binaural sine tones shift every 11 seconds. Set your beat difference, sequence, and listening level.</p>
+        <p class="intro">Binaural sine tones stay steady by default. Pick a sequence only if you want the tone to shift, and set your listening level.</p>
 
         <span class="section-label">Tone presets</span>
         <div class="presets" aria-label="Tone presets">
@@ -1803,6 +1803,7 @@ def render_tones():
           <div class="control">
             <label class="section-label" for="cycle-mode">Tone sequence</label>
             <select id="cycle-mode">
+              <option value="steady" selected>Single tone</option>
               <option value="random">Random</option>
               <option value="sweep">Chakra Sweep</option>
             </select>
@@ -1884,7 +1885,17 @@ def render_tones():
           }
 
           function sequenceLabel() {
+            if (cycleModeSelect.value === "steady") return "Single tone";
             return cycleModeSelect.value === "sweep" ? "Chakra Sweep" : "Random";
+          }
+
+          function startSequenceTimer() {
+            if (shiftInterval) {
+              clearInterval(shiftInterval);
+              shiftInterval = null;
+            }
+            if (cycleModeSelect.value === "steady") return;
+            shiftInterval = setInterval(shiftToNextPreset, AUTO_SHIFT_INTERVAL_MS);
           }
 
           function applyFrequency(freq, announce = true) {
@@ -1906,9 +1917,10 @@ def render_tones():
 
             if (announce) {
               const state = leftOsc && rightOsc ? "playing" : "idle";
+              const suffix = cycleModeSelect.value === "steady" ? "" : " Shifts every 11 seconds.";
               setStatus(
                 `${state === "playing" ? "Playing" : "Ready"} binaural sine — ${selectedPresetName(selectedFrequency)} ` +
-                `(${selectedFrequency} Hz + ${beatFrequency} Hz beat, ${sequenceLabel()}). Shifts every 11 seconds.`,
+                `(${selectedFrequency} Hz + ${beatFrequency} Hz beat, ${sequenceLabel()}).${suffix}`,
                 state,
               );
             }
@@ -2003,7 +2015,7 @@ def render_tones():
               rightPanner.connect(audioContext.destination);
               rightOsc.start();
 
-              shiftInterval = setInterval(shiftToNextPreset, AUTO_SHIFT_INTERVAL_MS);
+              startSequenceTimer();
               setPlayingUI(true);
               applyFrequency(selectedFrequency);
             } catch (error) {
@@ -2036,6 +2048,7 @@ def render_tones():
             sequenceIndex = presetFrequencies.indexOf(selectedFrequency);
             sequenceDirection = 1;
             applyFrequency(selectedFrequency);
+            if (leftOsc && rightOsc) startSequenceTimer();
           });
           volume.addEventListener("input", () => {
             updateVolumeLabel();
