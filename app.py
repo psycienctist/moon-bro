@@ -2591,6 +2591,15 @@ PAGE_HELP_GUIDES = {
             "Do not publish exact birth details in public discussion areas.",
         ),
     },
+    "Tarot": {
+        "title": "Tarot guide",
+        "intro": "A reflective reading for perspective—not a fixed prediction or a substitute for your own judgment.",
+        "items": (
+            "Optional question or intention",
+            "You can leave this blank. Avoid entering private information you would not want saved in the app session.",
+            "Reflection, not fate: a difficult theme is not a sentence or a guarantee. Use it as a prompt to prepare, seek support, set a boundary, or choose a different approach.",
+        ),
+    },
 }
 
 
