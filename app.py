@@ -409,6 +409,8 @@ LUNATICK_CSS = """
        above the Moon Monitor on phone screens. */
     [data-testid="stHeader"] {
         background: transparent !important;
+        /* Let taps pass through the empty header to the Tarot menu button. */
+        pointer-events: none !important;
     }
 
     @media (prefers-reduced-motion: reduce) {
