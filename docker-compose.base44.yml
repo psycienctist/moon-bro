@@ -1,0 +1,52 @@
+# Base44 development environment for LunaTicK (Python / Streamlit).
+#
+# Runs the app from the cloned source with Streamlit's file watcher enabled so
+# edits show up in the preview without rebuilding an image. Dependencies are
+# installed from requirements.txt on every container start (nothing is baked
+# into an image). Local SQLite files (*.db) are created in the repo working dir
+# and are git-ignored by the project.
+services:
+  web:
+    image: python:3.11-slim
+    working_dir: /app
+    volumes:
+      - ./:/app
+    command:
+      - sh
+      - -ec
+      - |
+        pip install --no-cache-dir --disable-pip-version-check -r requirements.txt
+        exec streamlit run app.py \
+          --server.port 3000 \
+          --server.address 0.0.0.0 \
+          --server.headless true \
+          --server.enableCORS false \
+          --server.enableXsrfProtection false \
+          --server.runOnSave true \
+          --server.fileWatcherType poll
+    ports:
+      - "3000:3000"
+    environment:
+      - BASE44_PREVIEW_MODE
+      - PYTHONUNBUFFERED=1
+      - STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
+    env_file:
+      # Platform-managed secrets (Auth0, Supabase, etc.). Optional: the app boots
+      # and shows its sign-in screen without them.
+      - path: /run/base44/app.env
+        required: false
+    restart: on-failure
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request;urllib.request.urlopen('http://127.0.0.1:3000/_stcore/health', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 180s
+    labels:
+      base44.project: LunaTicK
+      base44.kind: web
+      base44.port: 3000
