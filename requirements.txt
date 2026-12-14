@@ -5,4 +5,6 @@ ephem>=4.1.0
 # pysweph retains the `import swisseph as swe` API and ships Linux wheels for current Python versions.
 pysweph==2.10.3.6
 timezonefinder>=8.3.0
+# Skyfield + JPL DE421 for planetary positions and the Ascendant (Swiss Ephemeris stays as the fallback).
+skyfield>=1.49
 requests>=2.31.0
