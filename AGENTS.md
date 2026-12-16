@@ -28,8 +28,11 @@ curl -s http://localhost:3000/_stcore/health                 # Streamlit's own h
 
 Runtime data is `lunatick.db` in the repository root (gitignored, created on the
 first page load). Local SQLite is the default backend: `[storage]
-data_backend = "sqlite"`. The Supabase path activates only when the `[supabase]`
-secret is set.
+data_backend = "sqlite"`. The Supabase path activates only when
+`data_backend = "supabase"` (`DATA_BACKEND`) is set *and* the `[supabase]` block
+(`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`) is present; with only the URL and
+key set, nothing leaves SQLite. The target schema comes from
+`supabase/migrations/` and must be applied to the project before switching.
 
 ## Credentials: Streamlit reads secrets from a TOML file, not the environment
 
@@ -39,8 +42,11 @@ bridges the two: on container start it renders `.streamlit/secrets.toml`
 (gitignored) from `AUTH0_CLIENT_ID`, `AUTH0_CLIENT_SECRET`,
 `AUTH0_SERVER_METADATA_URL`, `AUTH_COOKIE_SECRET`,
 `AUTH0_DATABASE_CONNECTION` (optional), `DEEPSEEK_API_KEY` (optional, Home
-reading interpretation) and `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY`
-(optional). No credential value is ever echoed. Never commit `secrets.toml` —
+reading interpretation), `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY`
+(optional, `[supabase]`), `DATA_BACKEND` (optional, `[storage] data_backend`)
+and `BACKUP_OWNER_EMAIL` (optional, `[backup] owner_email`, used by the
+owner-only backup export and founder moderation). No credential value is ever
+echoed. Never commit `secrets.toml` —
 see `.streamlit/secrets.toml.example` for the shape Streamlit expects.
 
 ## Sandbox-specific wiring (gated on `BASE44_PREVIEW_MODE=1`)
