@@ -1,7 +1,7 @@
 # AGENTS.md — working in this repository
 
 Non-obvious things a future session needs. Manifests and the README already
-describe the app itself (Python/Streamlit, PyEphem, pysweph, SQLite).
+describe the app itself (Python/Streamlit, PyEphem, pysweph, Skyfield, SQLite).
 
 ## Run it here
 
@@ -13,14 +13,23 @@ curl -s http://localhost:3000/_stcore/health                 # Streamlit's own h
 
 * `Dockerfile.base44` bakes **dependencies only** (`requirements.txt`); the
   source is bind-mounted, and Streamlit runs with `--server.runOnSave`, so edits
-  to `app.py` and the feature modules appear without a rebuild. Rebuild only
-  when `requirements.txt` changes.
+  to `app.py` and the feature modules appear without a rebuild. The container
+  does not install dependencies at start, so rebuild (`up -d --build`) whenever
+  `requirements.txt` changes.
 * The entry point is `streamlit_app.py`, which delegates to `app.py`.
 * Watch mode uses polling (`--server.fileWatcherType=poll`) because the source
   arrives through a bind mount.
-* Runtime data is `lunatick.db` in the repository root (gitignored, created on
-  first page load). Local SQLite is the default backend: `[storage]
-  data_backend = "sqlite"`; Supabase is optional and off unless configured.
+* The 17 MB JPL DE421 ephemeris that `skyfield_astro.py` needs on first chart
+  render is downloaded into `LUNATICK_SKYFIELD_DIR`, which compose points at the
+  `skyfield-ephemeris` named volume. Do not leave it at its `.skyfield-data`
+  default: that path is inside the bind-mounted checkout and is not gitignored.
+
+## Data
+
+Runtime data is `lunatick.db` in the repository root (gitignored, created on the
+first page load). Local SQLite is the default backend: `[storage]
+data_backend = "sqlite"`. The Supabase path activates only when the `[supabase]`
+secret is set.
 
 ## Credentials: Streamlit reads secrets from a TOML file, not the environment
 
@@ -42,8 +51,9 @@ see `.streamlit/secrets.toml.example` for the shape Streamlit expects.
   mismatched Origin as cross-site and closes the client WebSocket
   (`Rejecting WebSocket connection with disallowed Origin or Host header`),
   leaving the page permanently disconnected. The entry point therefore adds the
-  preview origin to Streamlit's own `server.corsAllowedOrigins`. With the flag
-  unset nothing is added and Streamlit's defaults apply unchanged.
+  preview origin to Streamlit's own `server.corsAllowedOrigins`, which keeps CORS
+  and XSRF protection on. With the flag unset nothing is added and Streamlit's
+  defaults apply unchanged.
 * The same entry point derives `[auth] redirect_uri` as
   `https://3000-$BASE44_PUBLIC_HOST_SUFFIX/oauth2callback`, because that address
   changes whenever the sandbox is recreated. `AUTH_REDIRECT_URI` overrides it.
@@ -62,13 +72,24 @@ rather than inside the preview iframe.
 
 ## Tests
 
-`pytest` is not in `requirements.txt`, so install it in the running container
-before running the suite (it is not persisted across a recreate):
+Most tests are plain Python scripts that read the source and raise on failure;
+`test_moon.py` imports pytest, so install it in the running container before
+running that one (not persisted across a recreate):
 
 ```bash
+docker compose -f docker-compose.base44.yml exec -T web sh -c \
+  'for f in test_*.py; do python "$f" || echo "FAIL $f"; done'
 docker compose -f docker-compose.base44.yml exec -T web sh -c \
   "pip install pytest && python -m pytest test_moon.py"
 ```
 
-`test_*_static.py` tests read the source files directly; the rest import the
-feature modules.
+`test_track_calendar_static.py` and `test_bottom_nav_layout.py` assert
+markers/markup that the current code no longer contains, so they fail on a
+clean checkout. `test_*_static.py` tests read the source files directly; the
+rest import the feature modules.
+
+## Known inconsistency
+
+`app.py` reloads `cosmic_cards` when `CARD_MODULE_VERSION != "birth_chart_horoscope_v1"`,
+but `cosmic_cards.py` defines `"birth_chart_svg_v2"`, so the module is reloaded
+on every run.

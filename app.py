@@ -409,6 +409,8 @@ LUNATICK_CSS = """
        above the Moon Monitor on phone screens. */
     [data-testid="stHeader"] {
         background: transparent !important;
+        /* Let taps pass through the empty header to the Tarot menu button. */
+        pointer-events: none !important;
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -963,15 +965,17 @@ LUNATICK_CSS = """
         transform: scale(0.93);
     }
 
+    /* Help sits in the bottom strip, directly left of the Settings gear,
+       at the gear's 2.625rem size, on top of the Home logo's right end. */
     [class*="st-key-lunatick-page-help-button"] [data-testid="stButton"] {
         position: fixed !important;
-        top: calc(0.9rem + env(safe-area-inset-top)) !important;
-        right: calc(2rem + env(safe-area-inset-right)) !important;
+        bottom: 0 !important;
+        left: calc(50vw - 2.625rem) !important;
         /* Streamlit's transparent header sits at z-index 999990. The Help
            trigger must be above it for physical taps, not only DOM clicks. */
         z-index: 1000001 !important;
-        width: 2.15rem !important;
-        height: 2.15rem !important;
+        width: 2.625rem !important;
+        height: 2.625rem !important;
         margin: 0 !important;
         padding: 0 !important;
         pointer-events: auto !important;
@@ -988,14 +992,14 @@ LUNATICK_CSS = """
         font-family: 'Orbitron', sans-serif;
         font-size: 0.92rem !important;
         font-weight: 900;
-        height: 2.15rem !important;
+        height: 2.625rem !important;
         justify-content: center;
         line-height: 1;
         min-height: 0 !important;
         padding: 0 !important;
         pointer-events: auto !important;
         transition: border-color 180ms ease, background 180ms ease, box-shadow 180ms ease, transform 180ms ease;
-        width: 2.15rem !important;
+        width: 2.625rem !important;
     }
 
     [class*="st-key-lunatick-page-help-button"] [data-testid="stButton"] button:hover,
@@ -1086,8 +1090,8 @@ LUNATICK_CSS = """
         }
 
         [class*="st-key-lunatick-page-help-button"] [data-testid="stButton"] {
-            top: calc(0.9rem + env(safe-area-inset-top)) !important;
-            right: calc(1.25rem + env(safe-area-inset-right)) !important;
+            bottom: 0 !important;
+            left: calc(50vw - 2.625rem) !important;
         }
 
         [class*="st-key-lunatick-page-help-popover"] {
@@ -1096,6 +1100,13 @@ LUNATICK_CSS = """
             width: calc(100vw - 2.5rem) !important;
             max-height: calc(100dvh - 10.25rem - env(safe-area-inset-bottom)) !important;
             padding: 0.75rem !important;
+        }
+    }
+
+    /* Desktop: the gear moves to the far right, so Help follows it. */
+    @media (min-width: 769px) {
+        [class*="st-key-lunatick-page-help-button"] [data-testid="stButton"] {
+            left: calc(100vw - 5.25rem) !important;
         }
     }
 
@@ -1630,6 +1641,11 @@ def render_tones():
           border-color: var(--violet);
         }
 
+        .tone-space[data-playing="true"] .preset[aria-pressed="true"] {
+          border-color: var(--mint);
+          box-shadow: 0 0 0 1px var(--mint);
+        }
+
         .preset-name {
           display: block;
           font-size: 0.78rem;
@@ -1651,6 +1667,36 @@ def render_tones():
         }
 
         .control { min-width: 0; }
+
+        .control-wide { grid-column: 1 / -1; }
+
+        .transition-label { flex: 0 0 auto; margin-bottom: 0; }
+
+        .binaural-line {
+          align-items: center;
+          display: flex;
+          gap: 0.45rem;
+          min-height: 2.45rem;
+        }
+
+        .binaural-toggle {
+          align-items: center;
+          color: var(--text);
+          cursor: pointer;
+          display: flex;
+          flex: 0 0 auto;
+          font-size: 0.78rem;
+          gap: 0.32rem;
+        }
+
+        .binaural-toggle input {
+          accent-color: var(--violet);
+          height: 1.05rem;
+          margin: 0;
+          width: 1.05rem;
+        }
+
+        .binaural-line input[type="number"][hidden] { display: none; }
 
         select,
         input[type="number"] {
@@ -1767,7 +1813,7 @@ def render_tones():
       <main class="tone-space" aria-labelledby="tones-title">
         <div class="eyebrow">Lunatick sound space</div>
         <h1 id="tones-title">Healing tones</h1>
-        <p class="intro">Binaural sine tones shift every 11 seconds. Set your beat difference, sequence, and listening level.</p>
+        <p class="intro">Sine tones stay steady by default. Pick a sequence only if you want the tone to shift, and set your listening level.</p>
 
         <span class="section-label">Tone presets</span>
         <div class="presets" aria-label="Tone presets">
@@ -1797,12 +1843,18 @@ def render_tones():
             <input id="frequency" type="number" min="100" max="1000" step="1" value="432" inputmode="numeric">
           </div>
           <div class="control">
-            <label class="section-label" for="beat">Beat difference (Hz)</label>
-            <input id="beat" type="number" min="0" max="20" step="0.01" value="7.83" inputmode="decimal">
+            <span class="section-label">Binaural (headphones)</span>
+            <div class="binaural-line">
+              <label class="binaural-toggle" for="binaural">
+                <input id="binaural" type="checkbox" role="switch" aria-checked="false"><span id="binaural-state">Off</span>
+              </label>
+              <input id="beat" type="number" min="0" max="20" step="0.01" value="7.83" inputmode="decimal" aria-label="Beat difference (Hz)" title="Beat difference (Hz)" hidden>
+            </div>
           </div>
           <div class="control">
             <label class="section-label" for="cycle-mode">Tone sequence</label>
             <select id="cycle-mode">
+              <option value="steady" selected>Single tone</option>
               <option value="random">Random</option>
               <option value="sweep">Chakra Sweep</option>
             </select>
@@ -1814,6 +1866,13 @@ def render_tones():
               <output id="volume-value" for="volume">6%</output>
             </div>
           </div>
+          <div class="control control-wide">
+            <div class="volume-line">
+              <label class="section-label transition-label" for="transition">Transition</label>
+              <input id="transition" type="range" min="0" max="2.5" value="2.5" step="0.25" aria-describedby="transition-value">
+              <output id="transition-value" for="transition">2.5 s</output>
+            </div>
+          </div>
         </div>
 
         <div class="actions">
@@ -1821,7 +1880,7 @@ def render_tones():
           <button id="stop" class="action stop" type="button" disabled>Stop tone</button>
         </div>
 
-        <p id="status" class="status" role="status" aria-live="polite" data-state="idle">Ready — Moon is selected for binaural sine playback.</p>
+        <p id="status" class="status" role="status" aria-live="polite" data-state="idle">Ready — Moon is selected for a steady sine tone.</p>
         <p class="note">For personal relaxation only. This feature is not medical treatment or a substitute for professional care.</p>
       </main>
 
@@ -1831,16 +1890,20 @@ def render_tones():
           const presetButtons = [...document.querySelectorAll(".preset")];
           const frequencyInput = document.getElementById("frequency");
           const beatInput = document.getElementById("beat");
+          const binauralInput = document.getElementById("binaural");
+          const binauralState = document.getElementById("binaural-state");
           const cycleModeSelect = document.getElementById("cycle-mode");
           const volume = document.getElementById("volume");
           const volumeValue = document.getElementById("volume-value");
+          const transitionInput = document.getElementById("transition");
+          const transitionValue = document.getElementById("transition-value");
+          const toneSpace = document.querySelector(".tone-space");
           const startButton = document.getElementById("start");
           const stopButton = document.getElementById("stop");
           const status = document.getElementById("status");
 
           const LOCKED_WAVEFORM = "sine";
           const AUTO_SHIFT_INTERVAL_MS = 11000;
-          const GLIDE_DURATION_SECONDS = 2.5;
           const presetFrequencies = [174, 285, 432, 528, 639, 741];
 
           let audioContext = null;
@@ -1850,9 +1913,11 @@ def render_tones():
           let rightGain = null;
           let selectedFrequency = 432;
           let beatFrequency = 7.83;
+          let binauralOn = false;
           let shiftInterval = null;
           let sequenceIndex = presetFrequencies.indexOf(selectedFrequency);
           let sequenceDirection = 1;
+          let starting = false;
 
           function setStatus(message, state = "idle") {
             status.textContent = message;
@@ -1871,6 +1936,27 @@ def render_tones():
           function setPlayingUI(isPlaying) {
             startButton.disabled = isPlaying;
             stopButton.disabled = !isPlaying;
+            toneSpace.dataset.playing = String(isPlaying);
+          }
+
+          function glideSeconds() {
+            const raw = Number(transitionInput.value);
+            return Number.isFinite(raw) ? Math.min(2.5, Math.max(0, raw)) : 2.5;
+          }
+
+          function updateTransitionLabel() {
+            const seconds = glideSeconds();
+            transitionValue.textContent = seconds === 0 ? "Instant" : `${seconds} s`;
+          }
+
+          function moveOsc(osc, target, now, seconds) {
+            osc.frequency.cancelScheduledValues(now);
+            if (seconds <= 0) {
+              osc.frequency.setValueAtTime(target, now);
+              return;
+            }
+            osc.frequency.setValueAtTime(osc.frequency.value, now);
+            osc.frequency.exponentialRampToValueAtTime(target, now + seconds);
           }
 
           function updateVolumeLabel() {
@@ -1884,7 +1970,38 @@ def render_tones():
           }
 
           function sequenceLabel() {
+            if (cycleModeSelect.value === "steady") return "Single tone";
             return cycleModeSelect.value === "sweep" ? "Chakra Sweep" : "Random";
+          }
+
+          function startSequenceTimer() {
+            if (shiftInterval) {
+              clearInterval(shiftInterval);
+              shiftInterval = null;
+            }
+            if (cycleModeSelect.value === "steady") return;
+            shiftInterval = setInterval(shiftToNextPreset, AUTO_SHIFT_INTERVAL_MS);
+          }
+
+          function rightFrequency() {
+            return binauralOn ? selectedFrequency + beatFrequency : selectedFrequency;
+          }
+
+          function announceStatus() {
+            const state = leftOsc && rightOsc ? "playing" : "idle";
+            const suffix = cycleModeSelect.value === "steady" ? "" : " Shifts every 11 seconds.";
+            const detail = binauralOn
+              ? `binaural sine — ${selectedPresetName(selectedFrequency)} (${selectedFrequency} Hz + ${beatFrequency} Hz beat, ${sequenceLabel()}). Use headphones.`
+              : `steady sine — ${selectedPresetName(selectedFrequency)} (${selectedFrequency} Hz, ${sequenceLabel()}).`;
+            setStatus(`${state === "playing" ? "Playing" : "Ready"} ${detail}${suffix}`, state);
+          }
+
+          function settleRightOsc() {
+            if (!(audioContext && rightOsc)) return;
+            const now = audioContext.currentTime;
+            rightOsc.frequency.cancelScheduledValues(now);
+            rightOsc.frequency.setValueAtTime(rightOsc.frequency.value, now);
+            rightOsc.frequency.setTargetAtTime(rightFrequency(), now, 0.03);
           }
 
           function applyFrequency(freq, announce = true) {
@@ -1895,23 +2012,12 @@ def render_tones():
 
             if (audioContext && leftOsc && rightOsc) {
               const now = audioContext.currentTime;
-              leftOsc.frequency.cancelScheduledValues(now);
-              leftOsc.frequency.exponentialRampToValueAtTime(selectedFrequency, now + GLIDE_DURATION_SECONDS);
-              rightOsc.frequency.cancelScheduledValues(now);
-              rightOsc.frequency.exponentialRampToValueAtTime(
-                selectedFrequency + beatFrequency,
-                now + GLIDE_DURATION_SECONDS,
-              );
+              const seconds = glideSeconds();
+              moveOsc(leftOsc, selectedFrequency, now, seconds);
+              moveOsc(rightOsc, rightFrequency(), now, seconds);
             }
 
-            if (announce) {
-              const state = leftOsc && rightOsc ? "playing" : "idle";
-              setStatus(
-                `${state === "playing" ? "Playing" : "Ready"} binaural sine — ${selectedPresetName(selectedFrequency)} ` +
-                `(${selectedFrequency} Hz + ${beatFrequency} Hz beat, ${sequenceLabel()}). Shifts every 11 seconds.`,
-                state,
-              );
-            }
+            if (announce) announceStatus();
           }
 
           function shiftToNextPreset() {
@@ -1955,7 +2061,7 @@ def render_tones():
             leftGain = null;
             rightGain = null;
             setPlayingUI(false);
-            setStatus("Tone stopped. Ready for binaural sine playback.");
+            setStatus(binauralOn ? "Tone stopped. Ready for binaural sine playback." : "Tone stopped. Ready for a steady sine tone.");
           }
 
           async function startTone() {
@@ -1963,6 +2069,9 @@ def render_tones():
               setStatus("This browser does not support the Web Audio API.", "error");
               return;
             }
+            if (starting) return;
+            starting = true;
+            startButton.disabled = true;
 
             try {
               if (!audioContext || audioContext.state === "closed") {
@@ -1995,7 +2104,7 @@ def render_tones():
               const rightPanner = audioContext.createStereoPanner();
               rightPanner.pan.value = 1;
               rightOsc.type = LOCKED_WAVEFORM;
-              rightOsc.frequency.setValueAtTime(selectedFrequency + beatFrequency, now);
+              rightOsc.frequency.setValueAtTime(rightFrequency(), now);
               rightGain.gain.setValueAtTime(0, now);
               rightGain.gain.linearRampToValueAtTime(currentGain(), now + 0.12);
               rightOsc.connect(rightGain);
@@ -2003,10 +2112,12 @@ def render_tones():
               rightPanner.connect(audioContext.destination);
               rightOsc.start();
 
-              shiftInterval = setInterval(shiftToNextPreset, AUTO_SHIFT_INTERVAL_MS);
+              startSequenceTimer();
+              starting = false;
               setPlayingUI(true);
-              applyFrequency(selectedFrequency);
+              announceStatus();
             } catch (error) {
+              starting = false;
               console.error("Unable to start tone", error);
               leftOsc = null;
               rightOsc = null;
@@ -2018,7 +2129,22 @@ def render_tones():
           }
 
           presetButtons.forEach((button) => {
-            button.addEventListener("click", () => applyFrequency(Number(button.dataset.frequency)));
+            button.addEventListener("click", () => {
+              const freq = Number(button.dataset.frequency);
+              if (starting) {
+                applyFrequency(freq);
+                return;
+              }
+              const playing = Boolean(leftOsc && rightOsc);
+              if (playing && freq === selectedFrequency) {
+                stopTone();
+              } else if (playing) {
+                applyFrequency(freq);
+              } else {
+                applyFrequency(freq, false);
+                startTone();
+              }
+            });
           });
 
           frequencyInput.addEventListener("change", () => applyFrequency(frequencyInput.value));
@@ -2026,16 +2152,22 @@ def render_tones():
             const rawValue = Number(beatInput.value);
             beatFrequency = Math.min(20, Math.max(0, Number.isFinite(rawValue) ? rawValue : 7.83));
             beatInput.value = beatFrequency;
-            if (audioContext && rightOsc) {
-              rightOsc.frequency.cancelScheduledValues(audioContext.currentTime);
-              rightOsc.frequency.setTargetAtTime(selectedFrequency + beatFrequency, audioContext.currentTime, 0.03);
-            }
-            applyFrequency(selectedFrequency);
+            settleRightOsc();
+            announceStatus();
+          });
+          binauralInput.addEventListener("change", () => {
+            binauralOn = binauralInput.checked;
+            binauralInput.setAttribute("aria-checked", String(binauralOn));
+            binauralState.textContent = binauralOn ? "On" : "Off";
+            beatInput.hidden = !binauralOn;
+            settleRightOsc();
+            announceStatus();
           });
           cycleModeSelect.addEventListener("change", () => {
             sequenceIndex = presetFrequencies.indexOf(selectedFrequency);
             sequenceDirection = 1;
             applyFrequency(selectedFrequency);
+            if (leftOsc && rightOsc) startSequenceTimer();
           });
           volume.addEventListener("input", () => {
             updateVolumeLabel();
@@ -2049,6 +2181,7 @@ def render_tones():
               rightGain.gain.setTargetAtTime(gain, audioContext.currentTime, 0.025);
             }
           });
+          transitionInput.addEventListener("input", updateTransitionLabel);
           startButton.addEventListener("click", startTone);
           stopButton.addEventListener("click", stopTone);
 
@@ -2458,6 +2591,15 @@ PAGE_HELP_GUIDES = {
             "Do not publish exact birth details in public discussion areas.",
         ),
     },
+    "Tarot": {
+        "title": "Tarot guide",
+        "intro": "A reflective reading for perspective—not a fixed prediction or a substitute for your own judgment.",
+        "items": (
+            "Optional question or intention",
+            "You can leave this blank. Avoid entering private information you would not want saved in the app session.",
+            "Reflection, not fate: a difficult theme is not a sentence or a guarantee. Use it as a prompt to prepare, seek support, set a boundary, or choose a different approach.",
+        ),
+    },
 }
 
 
@@ -2532,6 +2674,22 @@ def render_page_help(page_name: str) -> None:
 # Render one destination in the normal page body.
 current_page = st.session_state.nav_page
 
+# The profile side panel (identity, Log out, Personal Cosmic Profile) belongs to Home only.
+# Elsewhere, hide the panel and its top-left open control so it cannot stay stuck open,
+# and undo the desktop nav offsets that assume an open sidebar.
+if current_page != "Home":
+    st.html(
+        "<style>"
+        '[data-testid="stSidebar"],[data-testid="stExpandSidebarButton"],'
+        '[data-testid="stSidebarCollapsedControl"]{display:none!important}'
+        "@media (min-width:769px){"
+        '.stAppViewContainer:has([data-testid="stSidebar"][aria-expanded="true"]) .st-key-lunatick-bottom-nav'
+        "{left:0!important;right:0!important;width:100%!important}"
+        '.stAppViewContainer:has([data-testid="stSidebar"][aria-expanded="true"]) [class*="st-key-lunatick-home-logo"] [data-testid="stButton"]'
+        "{left:0!important;width:calc(100vw - 2.625rem)!important}}"
+        "</style>"
+    )
+
 if current_page == "Home":
     render_home()
 elif current_page == "Community":
@@ -2539,6 +2697,18 @@ elif current_page == "Community":
 elif current_page == "Reading Requests":
     reading_requests.render_reading_requests()
 elif current_page == "Tarot":
+    # Today's date and tonight's moon for the tarot synthesis prompt. Passed through
+    # session state so tarot_reading.py never imports app.py.
+    try:
+        _tarot_now = datetime.now(timezone.utc)
+        _tarot_sky = get_celestial_data(_tarot_now)
+        st.session_state["tarot_sky"] = {
+            "date": _tarot_now.astimezone(ZoneInfo("America/New_York")).strftime("%A, %B %-d, %Y"),
+            "moon_phase": _tarot_sky["phase_name"],
+            "moon_sign": _tarot_sky["moon_sign"],
+        }
+    except Exception:
+        st.session_state.pop("tarot_sky", None)
     tarot_reading.render_tarot()
 elif current_page == "Cosmic Cards":
     cosmic_cards.render_cosmic_cards_tab()

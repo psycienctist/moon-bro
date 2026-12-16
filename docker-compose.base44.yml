@@ -1,11 +1,13 @@
-# Base44 development environment for LunaTicK.
+# Base44 development environment for LunaTicK (Python / Streamlit).
 #
 # Run from the repository root:
 #   docker compose -f docker-compose.base44.yml up -d --build
 #
 # The web entry point is host port 3000 (the preview port). The application
 # source is bind-mounted from the checkout and Streamlit runs with
-# --server.runOnSave, so edits appear without rebuilding the image.
+# --server.runOnSave, so edits appear without rebuilding an image. Dependencies
+# are the only thing baked into the image (Dockerfile.base44), so rebuild when
+# requirements.txt changes.
 services:
   web:
     build:
@@ -19,19 +21,25 @@ services:
     volumes:
       # Live source. The SQLite alpha database (lunatick.db, gitignored) is
       # created in the working directory and therefore lands here as well.
-      - .:/app
+      - ./:/app
+      # The 17 MB JPL DE421 ephemeris is downloaded once on first chart render;
+      # keep it out of the repository and reuse it across container recreates.
+      - skyfield-ephemeris:/var/cache/skyfield
     environment:
-      # Sandbox passthrough: the entry point builds the OIDC redirect URI from
-      # BASE44_PUBLIC_HOST_SUFFIX; BASE44_PREVIEW_MODE only records that this is
-      # the sandbox run (values are read, never hardcoded).
+      - PYTHONUNBUFFERED=1
+      # Sandbox passthrough: the entry point derives the OIDC redirect URI from
+      # BASE44_PUBLIC_HOST_SUFFIX and adds the preview origin to Streamlit's
+      # allowlist when BASE44_PREVIEW_MODE is "1". Values are read, never
+      # hardcoded.
       - BASE44_PREVIEW_MODE
       - BASE44_PUBLIC_HOST_SUFFIX
       - BASE44_SANDBOX_HOST_DOMAIN
-    # External-service credentials delivered by the platform (empty when the
-    # user has not supplied any yet). Listed last so real values win over
-    # anything set elsewhere.
+      - LUNATICK_SKYFIELD_DIR=/var/cache/skyfield
     env_file:
-      - /run/base44/app.env
+      # Platform-managed secrets (Auth0, Supabase, DeepSeek, ...). Optional: the
+      # app boots and shows its sign-in screen without them.
+      - path: /run/base44/app.env
+        required: false
     command:
       - sh
       - -ec
@@ -60,3 +68,6 @@ services:
       base44.project: "LunaTicK"
       base44.kind: "web"
       base44.port: "3000"
+
+volumes:
+  skyfield-ephemeris:

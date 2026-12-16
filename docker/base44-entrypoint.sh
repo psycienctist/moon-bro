@@ -35,6 +35,13 @@ fi
 if [ -n "${AUTH0_CLIENT_ID:-}${AUTH0_CLIENT_SECRET:-}${AUTH0_SERVER_METADATA_URL:-}${AUTH_COOKIE_SECRET:-}${DEEPSEEK_API_KEY:-}${SUPABASE_URL:-}" ]; then
     mkdir -p "$(dirname "$SECRETS_FILE")"
     {
+        # Top-level keys go before the first [section] header; TOML would
+        # otherwise nest them under that section (st.secrets reads this one at
+        # the top level).
+        if [ -n "${DEEPSEEK_API_KEY:-}" ]; then
+            printf 'DEEPSEEK_API_KEY = "%s"\n\n' "$DEEPSEEK_API_KEY"
+        fi
+
         if [ -n "${AUTH_COOKIE_SECRET:-}${REDIRECT_URI:-}" ]; then
             echo "[auth]"
             [ -n "${REDIRECT_URI:-}" ] && printf 'redirect_uri = "%s"\n' "$REDIRECT_URI"
@@ -60,11 +67,6 @@ if [ -n "${AUTH0_CLIENT_ID:-}${AUTH0_CLIENT_SECRET:-}${AUTH0_SERVER_METADATA_URL
 
         echo "[storage]"
         printf 'data_backend = "%s"\n' "${DATA_BACKEND:-sqlite}"
-
-        if [ -n "${DEEPSEEK_API_KEY:-}" ]; then
-            echo
-            printf 'DEEPSEEK_API_KEY = "%s"\n' "$DEEPSEEK_API_KEY"
-        fi
     } > "$SECRETS_FILE"
     echo "base44: wrote $SECRETS_FILE from environment (values not shown)"
 else

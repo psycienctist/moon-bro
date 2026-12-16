@@ -12,8 +12,6 @@ TONE_GENERATOR_HTML = r"""
   <style>
     :root {
       color-scheme: dark;
-      --ink: #05070a;
-      --panel: #0d111b;
       --panel-raised: #151b2a;
       --line: rgba(188, 140, 255, 0.32);
       --line-soft: rgba(255, 255, 255, 0.10);
@@ -21,7 +19,6 @@ TONE_GENERATOR_HTML = r"""
       --muted: #99a4bb;
       --violet: #bc8cff;
       --violet-light: #ddc8ff;
-      --blue: #58a6ff;
       --mint: #92e4bb;
       --rose: #ff8aa8;
     }
@@ -91,7 +88,8 @@ TONE_GENERATOR_HTML = r"""
     button, input, select { font: inherit; }
 
     .preset,
-    .action {
+    .action,
+    .mode-toggle button {
       border: 1px solid var(--line-soft);
       border-radius: 0.75rem;
       color: var(--text);
@@ -183,13 +181,12 @@ TONE_GENERATOR_HTML = r"""
     .mode-toggle button {
       flex: 1;
       border: none;
+      border-radius: 0;
       background: transparent;
       color: var(--muted);
       padding: 0.35rem 0;
       font-weight: 700;
       font-size: 0.75rem;
-      cursor: pointer;
-      transition: all 0.2s ease;
     }
 
     .mode-toggle button.active {
@@ -256,6 +253,15 @@ TONE_GENERATOR_HTML = r"""
       margin: 0.45rem 0 0;
     }
 
+    .hint {
+      color: var(--violet-light);
+      font-size: 0.7rem;
+      line-height: 1.42;
+      margin: 0.6rem 0 0;
+    }
+
+    [hidden] { display: none !important; }
+
     @media (max-width: 360px) {
       .controls { grid-template-columns: 1fr; }
     }
@@ -289,10 +295,9 @@ TONE_GENERATOR_HTML = r"""
       </button>
     </div>
 
-    <!-- Mode Toggle -->
     <div class="mode-toggle" role="group" aria-label="Audio mode">
-      <button id="mode-standard" class="active">Standard</button>
-      <button id="mode-binaural">Binaural (Headphones)</button>
+      <button id="mode-standard" class="active" type="button" aria-pressed="true">Continuous tone</button>
+      <button id="mode-binaural" type="button" aria-pressed="false">Binaural beats</button>
     </div>
 
     <div class="controls">
@@ -300,15 +305,16 @@ TONE_GENERATOR_HTML = r"""
         <label class="section-label" for="frequency">Base frequency</label>
         <input id="frequency" type="number" min="100" max="1000" step="1" value="432" inputmode="numeric">
       </div>
-      <div class="control" id="beat-control" style="display: none;">
+      <div class="control" id="beat-control" hidden>
         <label class="section-label" for="beat">Beat frequency (Hz)</label>
         <input id="beat" type="number" min="0" max="20" step="0.01" value="7.83" inputmode="decimal">
       </div>
       <div class="control">
         <label class="section-label" for="waveform">Waveform</label>
         <select id="waveform">
-          <option value="sine">Sine — soft</option>
+          <option value="sine">Sine — pure</option>
           <option value="triangle">Triangle — warm</option>
+          <option value="square">Square — hollow</option>
           <option value="sawtooth">Sawtooth — bright</option>
         </select>
       </div>
@@ -320,6 +326,8 @@ TONE_GENERATOR_HTML = r"""
         </div>
       </div>
     </div>
+
+    <p id="binaural-hint" class="hint" hidden>Binaural beats need headphones. Through speakers, the two tones mix into a pulsing wobble.</p>
 
     <div class="actions">
       <button id="start" class="action start" type="button">Start tone</button>
@@ -345,15 +353,18 @@ TONE_GENERATOR_HTML = r"""
       const modeStandard = document.getElementById("mode-standard");
       const modeBinaural = document.getElementById("mode-binaural");
       const beatControl = document.getElementById("beat-control");
+      const binauralHint = document.getElementById("binaural-hint");
+
+      const DEFAULT_FREQUENCY = 432;
+      const DEFAULT_BEAT = 7.83;
 
       let audioContext = null;
-      let leftOsc = null;
-      let rightOsc = null;
-      let leftGain = null;
-      let rightGain = null;
-      let selectedFrequency = 432;
+      // Every live voice lives here. Nothing is tracked by a shared variable,
+      // so no stray oscillator can outlive a Stop or be orphaned by a fast restart.
+      const voices = new Set();
+      let selectedFrequency = DEFAULT_FREQUENCY;
+      let beatFrequency = DEFAULT_BEAT;
       let isBinaural = false;
-      let beatFrequency = 7.83;
 
       function setStatus(message, state = "idle") {
         status.textContent = message;
@@ -361,7 +372,7 @@ TONE_GENERATOR_HTML = r"""
       }
 
       function selectedPresetName() {
-        const selected = presetButtons.find(button => button.getAttribute("aria-pressed") === "true");
+        const selected = presetButtons.find(b => b.getAttribute("aria-pressed") === "true");
         return selected ? selected.querySelector(".preset-name").textContent : "Custom";
       }
 
@@ -369,37 +380,71 @@ TONE_GENERATOR_HTML = r"""
         return Number(volume.value) / 100;
       }
 
-      function setPlayingUI(isPlaying) {
-        startButton.disabled = isPlaying;
-        stopButton.disabled = !isPlaying;
+      function isPlaying() {
+        return voices.size > 0;
       }
 
-      function updateVolumeLabel() {
-        volumeValue.textContent = `${volume.value}%`;
+      function setPlayingUI(playing) {
+        startButton.disabled = playing;
+        stopButton.disabled = !playing;
       }
 
-      function stopTone() {
-        const now = audioContext ? audioContext.currentTime : 0;
+      // Pitch a voice should hold, based on its role.
+      function targetFrequency(voice) {
+        return voice.role === "right" ? selectedFrequency + beatFrequency : selectedFrequency;
+      }
 
-        if (leftOsc) {
-          leftGain.gain.cancelScheduledValues(now);
-          leftGain.gain.setValueAtTime(Math.max(leftGain.gain.value, 0), now);
-          leftGain.gain.linearRampToValueAtTime(0, now + 0.10);
-          leftOsc.stop(now + 0.11);
-          leftOsc = null;
-          leftGain = null;
+      function describe() {
+        if (isBinaural) {
+          return `Binaural: ${selectedPresetName()} (${selectedFrequency} Hz + ${beatFrequency} Hz beat)`;
         }
-        if (rightOsc) {
-          rightGain.gain.cancelScheduledValues(now);
-          rightGain.gain.setValueAtTime(Math.max(rightGain.gain.value, 0), now);
-          rightGain.gain.linearRampToValueAtTime(0, now + 0.10);
-          rightOsc.stop(now + 0.11);
-          rightOsc = null;
-          rightGain = null;
-        }
+        return `Playing ${selectedPresetName()} at ${selectedFrequency} Hz.`;
+      }
 
+      // Fade out and release every live voice. Synchronous: references are
+      // dropped immediately, so a rapid Start after Stop cannot race it.
+      function stopAll() {
+        if (!audioContext) {
+          voices.clear();
+          return;
+        }
+        const now = audioContext.currentTime;
+        for (const voice of voices) {
+          const g = voice.gain.gain;
+          g.cancelScheduledValues(now);
+          g.setValueAtTime(g.value, now);
+          g.linearRampToValueAtTime(0, now + 0.08);
+          try { voice.osc.stop(now + 0.09); } catch (_) {}
+        }
+        voices.clear();
         setPlayingUI(false);
-        setStatus("Tone stopped. Ready when you are.");
+      }
+
+      function makeVoice(role, pan) {
+        const osc = audioContext.createOscillator();
+        const gain = audioContext.createGain();
+        const voice = { role, osc, gain, panner: null };
+
+        osc.type = waveform.value;
+        osc.frequency.setValueAtTime(targetFrequency(voice), audioContext.currentTime);
+
+        gain.gain.setValueAtTime(0, audioContext.currentTime);
+        gain.gain.linearRampToValueAtTime(currentGain(), audioContext.currentTime + 0.12);
+
+        osc.connect(gain);
+        if (pan !== null) {
+          voice.panner = audioContext.createStereoPanner();
+          voice.panner.pan.value = pan;
+          gain.connect(voice.panner);
+          voice.panner.connect(audioContext.destination);
+        } else {
+          gain.connect(audioContext.destination);
+        }
+
+        osc.onended = () => voices.delete(voice);
+        voices.add(voice);
+        osc.start();
+        return voice;
       }
 
       async function startTone() {
@@ -407,7 +452,6 @@ TONE_GENERATOR_HTML = r"""
           setStatus("This browser does not support the Web Audio API.", "error");
           return;
         }
-
         try {
           if (!audioContext || audioContext.state === "closed") {
             audioContext = new AudioContextClass();
@@ -416,193 +460,119 @@ TONE_GENERATOR_HTML = r"""
             await audioContext.resume();
           }
 
-          // Stop existing tones if any
-          if (leftOsc || rightOsc) {
-            stopTone();
-            // Wait a brief moment for cleanup
-            await new Promise(r => setTimeout(r, 100));
-          }
+          // Clear anything already sounding before building the new pair.
+          stopAll();
 
-          // Create oscillators based on mode
           if (isBinaural) {
-            // Left channel (Base frequency)
-            leftOsc = audioContext.createOscillator();
-            leftGain = audioContext.createGain();
-            const leftPanner = audioContext.createStereoPanner();
-            leftPanner.pan.value = -1; // Fully left
-
-            leftOsc.type = waveform.value;
-            leftOsc.frequency.setValueAtTime(selectedFrequency, audioContext.currentTime);
-
-            leftGain.gain.setValueAtTime(0, audioContext.currentTime);
-            leftGain.gain.linearRampToValueAtTime(currentGain(), audioContext.currentTime + 0.12);
-
-            leftOsc.connect(leftGain);
-            leftGain.connect(leftPanner);
-            leftPanner.connect(audioContext.destination);
-            leftOsc.start();
-
-            // Right channel (Base + Beat frequency)
-            const rightFreq = selectedFrequency + beatFrequency;
-            rightOsc = audioContext.createOscillator();
-            rightGain = audioContext.createGain();
-            const rightPanner = audioContext.createStereoPanner();
-            rightPanner.pan.value = 1; // Fully right
-
-            rightOsc.type = waveform.value;
-            rightOsc.frequency.setValueAtTime(rightFreq, audioContext.currentTime);
-
-            rightGain.gain.setValueAtTime(0, audioContext.currentTime);
-            rightGain.gain.linearRampToValueAtTime(currentGain(), audioContext.currentTime + 0.12);
-
-            rightOsc.connect(rightGain);
-            rightGain.connect(rightPanner);
-            rightPanner.connect(audioContext.destination);
-            rightOsc.start();
-
-            // Cleanup handlers
-            leftOsc.onended = () => { leftOsc = null; };
-            rightOsc.onended = () => { rightOsc = null; };
-
-            setPlayingUI(true);
-            setStatus(`Binaural: ${selectedPresetName()} (${selectedFrequency}Hz + ${beatFrequency}Hz beat)`, "playing");
+            makeVoice("left", -1);
+            makeVoice("right", 1);
           } else {
-            // Standard mono mode
-            leftOsc = audioContext.createOscillator();
-            leftGain = audioContext.createGain();
-
-            leftOsc.type = waveform.value;
-            leftOsc.frequency.setValueAtTime(selectedFrequency, audioContext.currentTime);
-
-            leftGain.gain.setValueAtTime(0, audioContext.currentTime);
-            leftGain.gain.linearRampToValueAtTime(currentGain(), audioContext.currentTime + 0.12);
-
-            leftOsc.connect(leftGain);
-            leftGain.connect(audioContext.destination);
-            leftOsc.start();
-
-            leftOsc.onended = () => { leftOsc = null; };
-
-            setPlayingUI(true);
-            setStatus(`Playing ${selectedPresetName()} at ${selectedFrequency} Hz.`, "playing");
+            makeVoice("mono", null);
           }
+
+          setPlayingUI(true);
+          setStatus(describe(), "playing");
         } catch (error) {
           console.error("Unable to start tone", error);
-          leftOsc = null;
-          rightOsc = null;
-          setPlayingUI(false);
+          stopAll();
           setStatus("The tone could not start. Check browser audio permissions and try again.", "error");
         }
       }
 
-      function updateActiveFrequency() {
-        const rawValue = Number(frequencyInput.value);
-        selectedFrequency = Math.min(1000, Math.max(100, Number.isFinite(rawValue) ? rawValue : 432));
-        frequencyInput.value = selectedFrequency;
-
-        if (isBinaural && leftOsc && rightOsc && audioContext) {
-          leftOsc.frequency.cancelScheduledValues(audioContext.currentTime);
-          leftOsc.frequency.setTargetAtTime(selectedFrequency, audioContext.currentTime, 0.03);
-          rightOsc.frequency.cancelScheduledValues(audioContext.currentTime);
-          rightOsc.frequency.setTargetAtTime(selectedFrequency + beatFrequency, audioContext.currentTime, 0.03);
-          setStatus(`Binaural: ${selectedPresetName()} (${selectedFrequency}Hz + ${beatFrequency}Hz beat)`, "playing");
-        } else if (leftOsc && audioContext) {
-          leftOsc.frequency.cancelScheduledValues(audioContext.currentTime);
-          leftOsc.frequency.setTargetAtTime(selectedFrequency, audioContext.currentTime, 0.03);
-          setStatus(`Playing ${selectedPresetName()} at ${selectedFrequency} Hz.`, "playing");
-        } else {
-          setStatus(`Ready — ${selectedPresetName()} is selected at ${selectedFrequency} Hz.`);
+      // Apply a pitch change to every live voice, not just one.
+      function retune() {
+        if (!audioContext) return;
+        const now = audioContext.currentTime;
+        for (const voice of voices) {
+          voice.osc.frequency.cancelScheduledValues(now);
+          voice.osc.frequency.setTargetAtTime(targetFrequency(voice), now, 0.03);
         }
       }
 
-      function updateBeat() {
-        const rawValue = Number(beatInput.value);
-        beatFrequency = Math.min(20, Math.max(0, Number.isFinite(rawValue) ? rawValue : 7.83));
-        beatInput.value = beatFrequency;
-
-        if (isBinaural && leftOsc && rightOsc && audioContext) {
-          rightOsc.frequency.cancelScheduledValues(audioContext.currentTime);
-          rightOsc.frequency.setTargetAtTime(selectedFrequency + beatFrequency, audioContext.currentTime, 0.03);
-          setStatus(`Binaural: ${selectedPresetName()} (${selectedFrequency}Hz + ${beatFrequency}Hz beat)`, "playing");
-        } else {
-          setStatus(`Binaural mode ready. Beat set to ${beatFrequency} Hz.`);
-        }
+      function setMode(binaural) {
+        isBinaural = binaural;
+        modeStandard.classList.toggle("active", !binaural);
+        modeBinaural.classList.toggle("active", binaural);
+        modeStandard.setAttribute("aria-pressed", String(!binaural));
+        modeBinaural.setAttribute("aria-pressed", String(binaural));
+        beatControl.hidden = !binaural;
+        binauralHint.hidden = !binaural;
+        if (isPlaying()) stopAll();
+        setStatus(binaural
+          ? `Binaural mode. Beat set to ${beatFrequency} Hz. Use headphones.`
+          : "Continuous tone mode. Select a frequency.");
       }
 
-      function clearPresetSelection() {
-        presetButtons.forEach(button => button.setAttribute("aria-pressed", "false"));
-      }
-
-      // Preset Buttons
       presetButtons.forEach(button => {
         button.addEventListener("click", () => {
           selectedFrequency = Number(button.dataset.frequency);
           frequencyInput.value = selectedFrequency;
           presetButtons.forEach(item => item.setAttribute("aria-pressed", String(item === button)));
-          updateActiveFrequency();
+          retune();
+          setStatus(isPlaying() ? describe() : `Ready — ${selectedPresetName()} is selected at ${selectedFrequency} Hz.`,
+                    isPlaying() ? "playing" : "idle");
         });
       });
 
-      // Mode Toggle
-      modeStandard.addEventListener("click", () => {
-        isBinaural = false;
-        modeStandard.classList.add("active");
-        modeBinaural.classList.remove("active");
-        beatControl.style.display = "none";
-        if (leftOsc || rightOsc) {
-          stopTone();
-        }
-        setStatus("Standard mode. Select a frequency.");
+      modeStandard.addEventListener("click", () => setMode(false));
+      modeBinaural.addEventListener("click", () => setMode(true));
+
+      frequencyInput.addEventListener("change", () => {
+        const raw = Number(frequencyInput.value);
+        selectedFrequency = Math.min(1000, Math.max(100, Number.isFinite(raw) ? raw : DEFAULT_FREQUENCY));
+        frequencyInput.value = selectedFrequency;
+        presetButtons.forEach(item => item.setAttribute("aria-pressed", "false"));
+        retune();
+        setStatus(isPlaying() ? describe() : `Ready — ${selectedFrequency} Hz selected.`,
+                  isPlaying() ? "playing" : "idle");
       });
 
-      modeBinaural.addEventListener("click", () => {
-        isBinaural = true;
-        modeBinaural.classList.add("active");
-        modeStandard.classList.remove("active");
-        beatControl.style.display = "block";
-        if (leftOsc || rightOsc) {
-          stopTone();
-        }
-        setStatus(`Binaural mode. Beat set to ${beatFrequency} Hz.`);
+      beatInput.addEventListener("change", () => {
+        const raw = Number(beatInput.value);
+        beatFrequency = Math.min(20, Math.max(0, Number.isFinite(raw) ? raw : DEFAULT_BEAT));
+        beatInput.value = beatFrequency;
+        retune();
+        setStatus(isPlaying() ? describe() : `Binaural mode ready. Beat set to ${beatFrequency} Hz.`,
+                  isPlaying() ? "playing" : "idle");
       });
 
-      frequencyInput.addEventListener("change", updateActiveFrequency);
-      beatInput.addEventListener("change", updateBeat);
-      
       waveform.addEventListener("change", () => {
-        if (leftOsc) leftOsc.type = waveform.value;
-        if (rightOsc) rightOsc.type = waveform.value;
+        for (const voice of voices) voice.osc.type = waveform.value;
       });
 
       volume.addEventListener("input", () => {
-        updateVolumeLabel();
-        const currentGainValue = currentGain();
-        if (leftGain && audioContext) {
-          leftGain.gain.cancelScheduledValues(audioContext.currentTime);
-          leftGain.gain.setTargetAtTime(currentGainValue, audioContext.currentTime, 0.025);
-        }
-        if (rightGain && audioContext) {
-          rightGain.gain.cancelScheduledValues(audioContext.currentTime);
-          rightGain.gain.setTargetAtTime(currentGainValue, audioContext.currentTime, 0.025);
+        volumeValue.textContent = `${volume.value}%`;
+        if (!audioContext) return;
+        const now = audioContext.currentTime;
+        for (const voice of voices) {
+          voice.gain.gain.cancelScheduledValues(now);
+          voice.gain.gain.setTargetAtTime(currentGain(), now, 0.025);
         }
       });
 
       startButton.addEventListener("click", startTone);
-      stopButton.addEventListener("click", stopTone);
+      stopButton.addEventListener("click", () => {
+        stopAll();
+        setStatus("Tone stopped. Ready when you are.");
+      });
 
       window.addEventListener("pagehide", () => {
-        if (leftOsc) { try { leftOsc.stop(); } catch (_) {} }
-        if (rightOsc) { try { rightOsc.stop(); } catch (_) {} }
+        stopAll();
         if (audioContext && audioContext.state !== "closed") {
           audioContext.close();
         }
       });
+
+      // Initial state.
+      setMode(false);
+      setPlayingUI(false);
     })();
   </script>
 </body>
 </html>
 """
 
+
 def render_healing_tones() -> None:
     """Render the embedded, client-side tone generator."""
-    components.html(TONE_GENERATOR_HTML, height=680, scrolling=False)
+    components.html(TONE_GENERATOR_HTML, height=720, scrolling=False)
