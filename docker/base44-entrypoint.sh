@@ -13,6 +13,7 @@
 #   DEEPSEEK_API_KEY                                 -> top-level key
 #   SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY         -> [supabase]
 #   DATA_BACKEND                                     -> [storage] data_backend
+#   BACKUP_OWNER_EMAIL                               -> [backup] owner_email
 #
 # The generated file is .streamlit/secrets.toml, which is gitignored, so no
 # credential is ever written into the repository. No value is ever echoed.
@@ -32,7 +33,7 @@ if [ -z "$REDIRECT_URI" ] && [ -n "$PUBLIC_HOST" ]; then
     REDIRECT_URI="https://3000-${PUBLIC_HOST}/oauth2callback"
 fi
 
-if [ -n "${AUTH0_CLIENT_ID:-}${AUTH0_CLIENT_SECRET:-}${AUTH0_SERVER_METADATA_URL:-}${AUTH_COOKIE_SECRET:-}${DEEPSEEK_API_KEY:-}${SUPABASE_URL:-}" ]; then
+if [ -n "${AUTH0_CLIENT_ID:-}${AUTH0_CLIENT_SECRET:-}${AUTH0_SERVER_METADATA_URL:-}${AUTH_COOKIE_SECRET:-}${DEEPSEEK_API_KEY:-}${SUPABASE_URL:-}${SUPABASE_SERVICE_ROLE_KEY:-}${DATA_BACKEND:-}${BACKUP_OWNER_EMAIL:-}" ]; then
     mkdir -p "$(dirname "$SECRETS_FILE")"
     {
         # Top-level keys go before the first [section] header; TOML would
@@ -62,6 +63,12 @@ if [ -n "${AUTH0_CLIENT_ID:-}${AUTH0_CLIENT_SECRET:-}${AUTH0_SERVER_METADATA_URL
             echo "[supabase]"
             printf 'url = "%s"\n' "${SUPABASE_URL:-}"
             printf 'service_role_key = "%s"\n' "${SUPABASE_SERVICE_ROLE_KEY:-}"
+            echo
+        fi
+
+        if [ -n "${BACKUP_OWNER_EMAIL:-}" ]; then
+            echo "[backup]"
+            printf 'owner_email = "%s"\n' "$BACKUP_OWNER_EMAIL"
             echo
         fi
 
