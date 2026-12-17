@@ -1,52 +1,73 @@
 # Base44 development environment for LunaTicK (Python / Streamlit).
 #
-# Runs the app from the cloned source with Streamlit's file watcher enabled so
-# edits show up in the preview without rebuilding an image. Dependencies are
-# installed from requirements.txt on every container start (nothing is baked
-# into an image). Local SQLite files (*.db) are created in the repo working dir
-# and are git-ignored by the project.
+# Run from the repository root:
+#   docker compose -f docker-compose.base44.yml up -d --build
+#
+# The web entry point is host port 3000 (the preview port). The application
+# source is bind-mounted from the checkout and Streamlit runs with
+# --server.runOnSave, so edits appear without rebuilding an image. Dependencies
+# are the only thing baked into the image (Dockerfile.base44), so rebuild when
+# requirements.txt changes.
 services:
   web:
-    image: python:3.11-slim
+    build:
+      context: .
+      dockerfile: Dockerfile.base44
+    image: base44-lunatick-dev
     working_dir: /app
+    restart: on-failure
+    ports:
+      - "3000:8501"
     volumes:
+      # Live source. The SQLite alpha database (lunatick.db, gitignored) is
+      # created in the working directory and therefore lands here as well.
       - ./:/app
+      # The 17 MB JPL DE421 ephemeris is downloaded once on first chart render;
+      # keep it out of the repository and reuse it across container recreates.
+      - skyfield-ephemeris:/var/cache/skyfield
+    environment:
+      - PYTHONUNBUFFERED=1
+      # Sandbox passthrough: the entry point derives the OIDC redirect URI from
+      # BASE44_PUBLIC_HOST_SUFFIX and adds the preview origin to Streamlit's
+      # allowlist when BASE44_PREVIEW_MODE is "1". Values are read, never
+      # hardcoded.
+      - BASE44_PREVIEW_MODE
+      - BASE44_PUBLIC_HOST_SUFFIX
+      - BASE44_SANDBOX_HOST_DOMAIN
+      - LUNATICK_SKYFIELD_DIR=/var/cache/skyfield
+    env_file:
+      # Platform-managed secrets (Auth0, Supabase, DeepSeek, ...). Optional: the
+      # app boots and shows its sign-in screen without them.
+      - path: /run/base44/app.env
+        required: false
     command:
       - sh
       - -ec
-      - |
-        pip install --no-cache-dir --disable-pip-version-check -r requirements.txt
-        exec streamlit run app.py \
-          --server.port 3000 \
-          --server.address 0.0.0.0 \
-          --server.headless true \
-          --server.enableCORS false \
-          --server.enableXsrfProtection false \
-          --server.runOnSave true \
-          --server.fileWatcherType poll
-    ports:
-      - "3000:3000"
-    environment:
-      - BASE44_PREVIEW_MODE
-      - PYTHONUNBUFFERED=1
-      - STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
-    env_file:
-      # Platform-managed secrets (Auth0, Supabase, etc.). Optional: the app boots
-      # and shows its sign-in screen without them.
-      - path: /run/base44/app.env
-        required: false
-    restart: on-failure
+      - >
+        sh docker/base44-entrypoint.sh
+        streamlit run streamlit_app.py
+        --server.port=8501
+        --server.address=0.0.0.0
+        --server.headless=true
+        --server.fileWatcherType=poll
+        --server.runOnSave=true
+        --browser.gatherUsageStats=false
     healthcheck:
+      # Streamlit's own health endpoint; the app defines no health route.
       test:
-        - CMD
-        - python
-        - -c
-        - "import urllib.request;urllib.request.urlopen('http://127.0.0.1:3000/_stcore/health', timeout=3)"
+        - CMD-SHELL
+        - >-
+          python -c "import urllib.request,sys;
+          sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health',
+          timeout=5).read().strip() == b'ok' else 1)"
       interval: 15s
-      timeout: 5s
+      timeout: 10s
       retries: 5
-      start_period: 180s
+      start_period: 60s
     labels:
-      base44.project: LunaTicK
-      base44.kind: web
-      base44.port: 3000
+      base44.project: "LunaTicK"
+      base44.kind: "web"
+      base44.port: "3000"
+
+volumes:
+  skyfield-ephemeris:
